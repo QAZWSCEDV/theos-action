@@ -94,6 +94,18 @@ inputs:
     description: "What branch to clone Shook from"
     required: false
     default: "main"
+  libsandy:
+    description: "Whether to install libSandy"
+    required: false
+    default: "false"
+  libsandy-src:
+    description: "What repo to clone libSandy from"
+    required: false
+    default: "opa334/libSandy"
+  libsandy-branch:
+    description: "What branch to clone libSandy from"
+    required: false
+    default: "main"
 
 runs:
   using: "composite"
@@ -275,6 +287,21 @@ runs:
 
         mkdir -p "$THEOS/mod/shook"
         cp -R . "$THEOS/mod/shook/"
+
+    - name: Setup libSandy
+      if: steps.theos-cache.outputs.cache-hit != 'true' && inputs.libsandy == 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ inputs.libsandy-src }}
+        ref: ${{ inputs.libsandy-branch }}
+        path: libsandy
+
+    - name: Install libSandy
+      if: steps.theos-cache.outputs.cache-hit != 'true' && inputs.libsandy == 'true'
+      shell: bash
+      run: |
+        cd libsandy
+        ./install_to_theos.sh
 
     - name: Update Theos
       if: steps.theos-cache.outputs.cache-hit == 'true'

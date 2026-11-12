@@ -11,7 +11,7 @@ Currently, **only macOS runners** are supported.
 The following inputs are available (all are optional) with their default values:
 
 ```yaml
-- uses: waruhachi/theos-action@v2.6.5
+- uses: waruhachi/theos-action@v2.6.6
   with:
       theos-src: 'theos/theos'
       theos-branch: 'master'
@@ -35,6 +35,9 @@ The following inputs are available (all are optional) with their default values:
       shook: true
       shook-src: 'ginsudev/Shook'
       shook-branch: 'main'
+      libsandy: true
+      libsandy-src: 'opa334/libSandy'
+      libsandy-branch: 'main'
 ```
 
 -   **`theos-src`**: Repository to clone Theos from.
@@ -59,6 +62,9 @@ The following inputs are available (all are optional) with their default values:
 -   **`shook`**: Whether to use Shook.
 -   **`shook-src`**: Repository to clone Shook from.
 -   **`shook-branch`**: Branch to clone Shook from.
+-   **`libsandy`**: Whether to use libSandy.
+-   **`libsandy-src`**: Repository to clone libSandy from.
+-   **`libsandy-branch`**: Branch to clone libSandy from.
 
 ---
 
@@ -104,6 +110,9 @@ jobs:
                 shook: 'true'
                 shook-src: 'waruhachi/Shook'
                 shook-branch: 'main'
+                libsandy: 'true'
+                libsandy-src: 'waruhachi/libSandy'
+                libsandy-branch: 'main'
 
             - name: Build Tweak
               run: |
