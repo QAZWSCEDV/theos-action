@@ -8,9 +8,12 @@ static BOOL sbContains(NSString *s, NSString *needle) {
     return [s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
-static void sbApplyLeftLayout(UIView *bar) {
-    if (!bar || gApplying) return;
+static void sbApplyLeftLayout(id barObj) {
+    if (!barObj || gApplying) return;
+    if (![barObj isKindOfClass:[UIView class]]) return;
+
     gApplying = YES;
+    UIView *bar = (UIView *)barObj;
 
     @try {
         UIView *timeView = nil;
