@@ -1,0 +1,25 @@
+name: Build StatusBarLeftTime
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: waruhachi/theos-action@main
+
+      - name: Build
+        run: |
+          export THEOS=$HOME/theos
+          make package
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: StatusBarLeftTime-deb
+          path: packages/*.deb
