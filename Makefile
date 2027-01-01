@@ -1,10 +1,8 @@
 ARCHS = armv7
 
-# 云端/本地通用组合：L1ghtmann armv7 工具链（clang 11）+ iPhoneOS10.3.sdk
-# （theos/sdks 里最后一个支持 armv7 的 SDK），部署目标 6.0，
-# 产物直接装到 iOS 6.1.3 的 iPhone 4s。本地若换成 iPhoneOS6.1.sdk，
-# 把中间的 10.3 改回 6.1 即可。
-TARGET = iphone:clang:10.3:6.0
+# 云端 Vusys/legacy-ios-actions 环境专用：L1ghtmann armv7 工具链（clang 11）
+# + iPhoneOS6.1.sdk，部署目标 6.0 —— 已在 iOS 6.1.3 (iPhone 4s) 真机验证的组合。
+TARGET = iphone:clang:6.1:6.0
 
 TWEAK_NAME = FSGesture
 FSGesture_FILES = Tweak.xm FSGesture.m
@@ -17,6 +15,7 @@ FSGesture_CFLAGS = -fno-objc-arc
 #  - deb 用 gzip 压缩：iOS 6 的 Cydia dpkg 只认 gzip，xz 包装不上
 TARGET_CODESIGN_FLAGS = -Hsha1 -S
 THEOS_PLATFORM_DEB_COMPRESSION_TYPE = gzip
+_THEOS_PLATFORM_DPKG_DEB_COMPRESSION = gzip
 
 include $(THEOS)/makefiles/common.mk
 include $(THEOS_MAKE_PATH)/tweak.mk
