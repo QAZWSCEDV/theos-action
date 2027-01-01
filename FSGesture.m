@@ -476,23 +476,13 @@ static UIImage *FSAppIconFromIconCache(NSString *ident) {
     return nil;
 }
 
-/// 直取路径：UIImage 私有类方法（开源 AppList 在 iOS 6 上用的快速接口）
-/// + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier format:(int)format scale:(CGFloat)scale;
-static UIImage *FSAppIconFromImageAPI(NSString *ident) {
-    Class uiImage = [UIImage class];
-    SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
-    if (!uiImage || ![(id)uiImage respondsToSelector:sel]) return nil;
-
-    id img = ((id (*)(id, SEL, id, int, CGFloat))objc_msgSend)((id)uiImage, sel, ident, 0,
-                                                                 [[UIScreen mainScreen] scale]);
-    if ([img isKindOfClass:[UIImage class]] && [img size].width > 10.0f) return img;
-    return nil;
-}
-
-/// SBIconModel 路径（iOS 6.1 私有头 + 开源 AppList 同款）：
+/// SBIconModel 路径（iOS 6.1 私有头 + 开源 AppList 服务端同款）：
 ///   [[SBIconController sharedInstance] model]                → SBIconModel
 ///   - applicationIconForDisplayIdentifier: / leafIconForIdentifier:  → SBIcon
 ///   - [icon getIconImage:2]                                   → UIImage（iOS 6 format=2）
+/// 注意：不要在 SpringBoard 里调用 [UIImage _applicationIconImageForBundleIdentifier:...]——
+/// 那是 AppList 的"客户端(app 进程)直连"路径，SpringBoard 自己正是图标服务方，
+/// 在 SpringBoard 内调用有自锁(XPC 等自己)风险 → 卡死。
 static UIImage *FSAppIconFromIconModel(NSString *ident) {
     id model = nil;
     SEL shared = sel_registerName("sharedInstance");
@@ -538,26 +528,29 @@ static UIImage *FSAppIconFromIconModel(NSString *ident) {
 }
 
 static UIImage *FSAppIconForIdentifier(NSString *ident) {
-    // 1. SBIconModel 取大图标（iOS 6.1 私有头已核实；AppList 对非小尺寸图标同路径）
-    UIImage *img = FSAppIconFromIconModel(ident);
-    if (img) return img;
+    if ([ident isKindOfClass:[NSString class]] == NO || [ident length] == 0) return nil;
 
-    // 2. UIImage 私有直取（AppList 小图标快速路径）
-    img = FSAppIconFromImageAPI(ident);
-    if (img) return img;
+    // 整套图标查找全部包在异常保护里：任何私有 API 抛异常都不能把 SpringBoard 带崩
+    @try {
+        // 1. SBIconModel 取大图标（iOS 6.1 私有头已核实；AppList 服务端同路径）
+        UIImage *img = FSAppIconFromIconModel(ident);
+        if (img) return img;
 
-    // 3. 图标缓存文件兜底
-    img = FSAppIconFromIconCache(ident);
-    if (img) return img;
+        // 2. 图标缓存文件兜底
+        img = FSAppIconFromIconCache(ident);
+        if (img) return img;
 
-    // 4. 旧固件 SBApplication -icon（iOS 6 没有此方法，纯防御）
-    id app = FSApplicationObjectForIdentifier(ident);
-    if (app) {
-        SEL icon = sel_registerName("icon");
-        if ([app respondsToSelector:icon]) {
-            id value = ((id (*)(id, SEL))objc_msgSend)(app, icon);
-            if ([value isKindOfClass:[UIImage class]]) return value;
+        // 3. 旧固件 SBApplication -icon（iOS 6 没有此方法，纯防御）
+        id app = FSApplicationObjectForIdentifier(ident);
+        if (app) {
+            SEL icon = sel_registerName("icon");
+            if ([app respondsToSelector:icon]) {
+                id value = ((id (*)(id, SEL))objc_msgSend)(app, icon);
+                if ([value isKindOfClass:[UIImage class]]) return value;
+            }
         }
+    } @catch (id exception) {
+        FSLog(@"icon lookup exception for %@", ident);
     }
     return nil;
 }
@@ -645,13 +638,17 @@ static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
 /// 从系统的"最近使用"模型里删掉该应用（iOS 6.1: SBAppSwitcherModel -remove:），
 /// 这样系统的双击 Home 卡片里它也会消失，不会"清完又复活"。
 static void FSRemoveFromSwitcherModel(NSString *ident) {
-    Class cls = objc_getClass("SBAppSwitcherModel");
-    SEL shared = sel_registerName("sharedInstance");
-    SEL rem    = sel_registerName("remove:");
-    if (!cls || ![(id)cls respondsToSelector:shared]) return;
-    id model = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
-    if (model && [model respondsToSelector:rem]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(model, rem, ident);
+    @try {
+        Class cls = objc_getClass("SBAppSwitcherModel");
+        SEL shared = sel_registerName("sharedInstance");
+        SEL rem    = sel_registerName("remove:");
+        if (!cls || ![(id)cls respondsToSelector:shared]) return;
+        id model = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+        if (model && [model respondsToSelector:rem]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(model, rem, ident);
+        }
+    } @catch (id exception) {
+        FSLog(@"switcher model remove exception for %@", ident);
     }
 }
 
@@ -2112,104 +2109,135 @@ static void FSAppScheduleHoldTimer(void) {
 BOOL FSAppHandleSendEvent(UIWindow *window, UIEvent *event) {
     if (window == nil || event == nil) return NO;
 
-    NSSet *all = [event allTouches];
-    if ([all count] == 0) return NO;
+    @try {
+        NSSet *all = [event allTouches];
+        if ([all count] == 0) return NO;
 
-    if (!gAppTracking) {
-        // 只认“单指落在底部手势区”的 began，其余原样放行给 App
-        if ([all count] != 1) return NO;
-        UITouch *touch = [all anyObject];
-        if ([touch phase] != UITouchPhaseBegan) return NO;
-
-        FSReloadPrefs();   // 手势开始时刷新配置，App 里改完 plist 也热生效
-        if (!gFSPrefs.enabled) return NO;
-
-        CGPoint p = [touch locationInView:window];
-        CGFloat h = FSKeyboardIsOnScreen() ? gFSPrefs.keyboardActivationHeight
-                                           : gFSPrefs.activationHeight;
-        CGRect rect = FSActivationRect(window.bounds.size,
-                                       FSCurrentInterfaceOrientation(), h);
-        if (!CGRectContainsPoint(rect, p)) return NO;
-
-        // 启动追踪：吞掉这整条触摸序列（iPhone X 语义：手势区触摸优先给系统）
-        gAppTracking  = YES;
-        gAppTouch     = [touch retain];
-        gAppStart     = p;
-        gAppHoldAnchor = p;
-        gAppStartT    = CFAbsoluteTimeGetCurrent();
-        gAppProgress  = 0.0f;
-        gAppLateral   = 0.0f;
-        gAppConsumed  = NO;
-        gAppAborted   = NO;
-        FSAppScheduleHoldTimer();
-
-        // 让 SpringBoard 把底部横条淡入请回来（横条住在 SpringBoard 的悬浮窗里，
-        // App 进程碰不到它；不通知的话在 App 里横条隐藏后就永远不再出现）。
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             CFSTR("com.zhf.fsgesture.act.peek"),
-                                             NULL, NULL, YES);
-
-        FSLog(@"app-side tracking began");
-        return YES;
-    }
-
-    // 追踪期间：一律吞掉（含第二条手指的新事件，避免误触 App）
-    UITouch *touch = gAppTouch;
-    if (touch != nil && [all containsObject:touch]) {
-        UITouchPhase phase = [touch phase];
-        if (phase == UITouchPhaseMoved) {
-            CGPoint p = [touch locationInView:window];
-            FSGeo geo = FSGeoForOrientation(FSCurrentInterfaceOrientation());
-            CGFloat dx = p.x - gAppStart.x;
-            CGFloat dy = p.y - gAppStart.y;
-            gAppProgress = dx * geo.up.x + dy * geo.up.y;
-            gAppLateral  = dx * geo.right.x + dy * geo.right.y;
-
-            // 手指停住后计时：离开锚点超过容差就重新计时
-            if (fabs(p.x - gAppHoldAnchor.x) > gFSPrefs.holdTolerance ||
-                fabs(p.y - gAppHoldAnchor.y) > gFSPrefs.holdTolerance) {
-                gAppHoldAnchor = p;
-                FSAppScheduleHoldTimer();
-            }
-        } else if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
-            BOOL wasConsumed = gAppConsumed;
-            BOOL cancelled   = (phase == UITouchPhaseCancelled);
-            CGFloat progress = gAppProgress;
-            CGFloat lateral  = gAppLateral;
-            CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - gAppStartT;
+        // —— 看门狗：一次手势不可能超过 2 秒 ——
+        // 如果上一次追踪的"结束/取消"事件丢了（最典型：App 内上滑停顿呼卡片，
+        // SpringBoard 立刻把 App 退到后台，手指还按着 —— 该触摸的 Ended
+        // 永远送不到本进程），不清理的话 gAppTracking 会永远是 YES，
+        // 之后本 App 的每一次触摸都被吞掉，点哪都没反应 —— 就是"死机"。
+        if (gAppTracking && (CFAbsoluteTimeGetCurrent() - gAppStartT > 2.0)) {
+            FSLog(@"app-side tracking watchdog fired - reset");
             FSAppResetTracking();
-            if (cancelled || wasConsumed) return YES;
-
-            CGFloat absLateral  = fabsf(lateral);
-            CGFloat absProgress = fabsf(progress);
-
-            BOOL horizontal = (absLateral >= gFSPrefs.switchDistance) &&
-                              (absLateral >= absProgress * 1.4f + 6.0f);
-            BOOL home = (progress >= gFSPrefs.homeDistance) &&
-                        (absProgress > absLateral);
-
-            // 快速甩动（flick）：时间短、位移小也触发
-            BOOL isFlick = (elapsed <= gFSPrefs.flickTime);
-            if (!horizontal && isFlick &&
-                absLateral >= gFSPrefs.flickDistance &&
-                absLateral > absProgress + 4.0f) {
-                horizontal = YES;
-            }
-            if (!home && !horizontal && isFlick &&
-                progress >= gFSPrefs.flickDistance &&
-                absProgress > absLateral) {
-                home = YES;
-            }
-
-            if (home) {
-                FSAppPostAction(kFSActionHome);
-            } else if (horizontal) {
-                FSAppPostAction(lateral > 0.0f ? kFSActionPrev : kFSActionNext);
-            }
-            // 未达阈值：手势放弃（手势区内的轻点不回传给 App，避免误触底部控件）
         }
+
+        // 追踪中：确认之前追踪的触摸还活着（仍在当前事件里、且状态是按下或移动）。
+        // 不在了就立刻复位，按全新事件重新判断 —— 绝不能让状态卡死。
+        if (gAppTracking) {
+            BOOL alive = NO;
+            if (gAppTouch != nil && [all containsObject:gAppTouch]) {
+                UITouchPhase p = [gAppTouch phase];
+                alive = (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary);
+            }
+            if (!alive) {
+                FSLog(@"app-side tracked touch vanished - reset");
+                FSAppResetTracking();
+            }
+        }
+
+        if (!gAppTracking) {
+            // 只认“单指落在底部手势区”的 began，其余原样放行给 App
+            if ([all count] != 1) return NO;
+            UITouch *touch = [all anyObject];
+            if ([touch phase] != UITouchPhaseBegan) return NO;
+
+            FSReloadPrefs();   // 手势开始时刷新配置，App 里改完 plist 也热生效
+            if (!gFSPrefs.enabled) return NO;
+
+            CGPoint p = [touch locationInView:window];
+            CGFloat h = FSKeyboardIsOnScreen() ? gFSPrefs.keyboardActivationHeight
+                                               : gFSPrefs.activationHeight;
+            CGRect rect = FSActivationRect(window.bounds.size,
+                                           FSCurrentInterfaceOrientation(), h);
+            if (!CGRectContainsPoint(rect, p)) return NO;
+
+            // 启动追踪：吞掉这整条触摸序列（iPhone X 语义：手势区触摸优先给系统）
+            gAppTracking  = YES;
+            gAppTouch     = [touch retain];
+            gAppStart     = p;
+            gAppHoldAnchor = p;
+            gAppStartT    = CFAbsoluteTimeGetCurrent();
+            gAppProgress  = 0.0f;
+            gAppLateral   = 0.0f;
+            gAppConsumed  = NO;
+            gAppAborted   = NO;
+            FSAppScheduleHoldTimer();
+
+            // 让 SpringBoard 把底部横条淡入请回来（横条住在 SpringBoard 的悬浮窗里，
+            // App 进程碰不到它；不通知的话在 App 里横条隐藏后就永远不再出现）。
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                 CFSTR("com.zhf.fsgesture.act.peek"),
+                                                 NULL, NULL, YES);
+
+            FSLog(@"app-side tracking began");
+            return YES;
+        }
+
+        // 追踪期间：吞掉属于本手势序列的事件（含第二条手指的新事件，避免误触 App）
+        UITouch *touch = gAppTouch;
+        if (touch != nil && [all containsObject:touch]) {
+            UITouchPhase phase = [touch phase];
+            if (phase == UITouchPhaseMoved) {
+                CGPoint p = [touch locationInView:window];
+                FSGeo geo = FSGeoForOrientation(FSCurrentInterfaceOrientation());
+                CGFloat dx = p.x - gAppStart.x;
+                CGFloat dy = p.y - gAppStart.y;
+                gAppProgress = dx * geo.up.x + dy * geo.up.y;
+                gAppLateral  = dx * geo.right.x + dy * geo.right.y;
+
+                // 手指停住后计时：离开锚点超过容差就重新计时
+                if (fabs(p.x - gAppHoldAnchor.x) > gFSPrefs.holdTolerance ||
+                    fabs(p.y - gAppHoldAnchor.y) > gFSPrefs.holdTolerance) {
+                    gAppHoldAnchor = p;
+                    FSAppScheduleHoldTimer();
+                }
+            } else if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+                BOOL wasConsumed = gAppConsumed;
+                BOOL cancelled   = (phase == UITouchPhaseCancelled);
+                CGFloat progress = gAppProgress;
+                CGFloat lateral  = gAppLateral;
+                CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - gAppStartT;
+                FSAppResetTracking();
+                if (cancelled || wasConsumed) return YES;
+
+                CGFloat absLateral  = fabsf(lateral);
+                CGFloat absProgress = fabsf(progress);
+
+                BOOL horizontal = (absLateral >= gFSPrefs.switchDistance) &&
+                                  (absLateral >= absProgress * 1.4f + 6.0f);
+                BOOL home = (progress >= gFSPrefs.homeDistance) &&
+                            (absProgress > absLateral);
+
+                // 快速甩动（flick）：时间短、位移小也触发
+                BOOL isFlick = (elapsed <= gFSPrefs.flickTime);
+                if (!horizontal && isFlick &&
+                    absLateral >= gFSPrefs.flickDistance &&
+                    absLateral > absProgress + 4.0f) {
+                    horizontal = YES;
+                }
+                if (!home && !horizontal && isFlick &&
+                    progress >= gFSPrefs.flickDistance &&
+                    absProgress > absLateral) {
+                    home = YES;
+                }
+
+                if (home) {
+                    FSAppPostAction(kFSActionHome);
+                } else if (horizontal) {
+                    FSAppPostAction(lateral > 0.0f ? kFSActionPrev : kFSActionNext);
+                }
+                // 未达阈值：手势放弃（手势区内的轻点不回传给 App，避免误触底部控件）
+            }
+        }
+        return YES;
+    } @catch (id exception) {
+        // 出了任何异常：复位状态并把事件放行，绝不影响 App 正常使用
+        FSLog(@"app-side handler exception - reset");
+        FSAppResetTracking();
+        return NO;
     }
-    return YES;
 }
 
 // SpringBoard 端：App 进程转发来的手势动作在这里落地执行
