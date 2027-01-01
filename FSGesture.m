@@ -713,7 +713,6 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 - (void)fs_layoutCards {
     CGFloat centerX = _screenW / 2.0f;
     CGFloat centerY = _screenH / 2.0f - 12.0f;
-    CGFloat cardFullH = _cardH + 46.0f;
 
     for (NSUInteger i = 0; i < [_cards count]; i++) {
         FSCardView *card = [_cards objectAtIndex:i];
