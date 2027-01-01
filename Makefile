@@ -6,7 +6,7 @@ TARGET = iphone:clang:6.1:6.0
 
 TWEAK_NAME = FSGesture
 FSGesture_FILES = Tweak.xm FSGesture.m
-FSGesture_FRAMEWORKS = UIKit Foundation CoreFoundation QuartzCore AudioToolbox
+FSGesture_FRAMEWORKS = UIKit CoreGraphics Foundation CoreFoundation QuartzCore AudioToolbox
 # 全部使用手动引用计数（MRR），避免旧工具链 / 旧 runtime 下 ARC 的坑
 FSGesture_CFLAGS = -fno-objc-arc
 
