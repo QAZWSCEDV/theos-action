@@ -2188,25 +2188,23 @@ BOOL FSAppHandleSendEvent(UIWindow *window, UIEvent *event) {
         NSSet *all = [event allTouches];
         if ([all count] == 0) return NO;
 
-        // —— 看门狗：一次手势不可能超过 2 秒 ——
+        // —— 看门狗：一次手势不可能超过 4 秒 ——
         // 如果上一次追踪的"结束/取消"事件丢了（最典型：App 内上滑停顿呼卡片，
         // SpringBoard 立刻把 App 退到后台，手指还按着 —— 该触摸的 Ended
         // 永远送不到本进程），不清理的话 gAppTracking 会永远是 YES，
         // 之后本 App 的每一次触摸都被吞掉，点哪都没反应 —— 就是"死机"。
-        if (gAppTracking && (CFAbsoluteTimeGetCurrent() - gAppStartT > 2.0)) {
+        if (gAppTracking && (CFAbsoluteTimeGetCurrent() - gAppStartT > 4.0)) {
             FSLog(@"app-side tracking watchdog fired - reset");
             FSAppResetTracking();
         }
 
-        // 追踪中：确认之前追踪的触摸还活着（仍在当前事件里、且状态是按下或移动）。
-        // 不在了就立刻复位，按全新事件重新判断 —— 绝不能让状态卡死。
+        // 追踪中：之前追踪的那根手指还在当前事件里吗？
+        // 只判断"在不在"，不看 phase —— Ended/Cancelled 也必须留给下面的追踪分支
+        // 走抬手判定（否则所有 App 内手势的抬手判定都会被跳过，表现为手势失灵）。
+        // 只有事件里完全没有那根手指了，才说明旧序列已死（ended 丢失），复位。
         if (gAppTracking) {
-            BOOL alive = NO;
-            if (gAppTouch != nil && [all containsObject:gAppTouch]) {
-                UITouchPhase p = [gAppTouch phase];
-                alive = (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary);
-            }
-            if (!alive) {
+            BOOL belongs = (gAppTouch != nil && [all containsObject:gAppTouch]);
+            if (!belongs) {
                 FSLog(@"app-side tracked touch vanished - reset");
                 FSAppResetTracking();
             }
