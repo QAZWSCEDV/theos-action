@@ -318,6 +318,7 @@ static BOOL FSLaunchApp(NSString *identifier) {
     if (!FSLaunchAppFn) return NO;
 
     int ret = FSLaunchAppFn((CFStringRef)identifier, false);
+    FSLog(@"launch %@ -> ret=%d", identifier, ret);
     return ret == 0;
 }
 
@@ -339,26 +340,62 @@ static NSString *FSTopAppIdentifier(void) {
 }
 
 static NSArray *FSRecentAppIdentifiers(void) {
+    // 1. SBAppSwitcherModel identifiers：最近使用顺序，最理想
     Class modelClass = objc_getClass("SBAppSwitcherModel");
     SEL shared = sel_registerName("sharedInstance");
     SEL idsSel = sel_registerName("identifiers");
 
-    if (!modelClass || ![(id)modelClass respondsToSelector:shared]) return nil;
-
-    id model = ((id (*)(id, SEL))objc_msgSend)((id)modelClass, shared);
-    if (!model || ![model respondsToSelector:idsSel]) return nil;
-
-    id ids = ((id (*)(id, SEL))objc_msgSend)(model, idsSel);
-    if (![ids isKindOfClass:[NSArray class]]) return nil;
-
-    NSMutableArray *result = [NSMutableArray array];
-    for (id ident in (NSArray *)ids) {
-        if ([ident isKindOfClass:[NSString class]] &&
-            ![ident isEqualToString:@"com.apple.springboard"]) {
-            [result addObject:ident];
+    if (modelClass && [(id)modelClass respondsToSelector:shared]) {
+        id model = ((id (*)(id, SEL))objc_msgSend)((id)modelClass, shared);
+        if (model && [model respondsToSelector:idsSel]) {
+            id ids = ((id (*)(id, SEL))objc_msgSend)(model, idsSel);
+            if ([ids isKindOfClass:[NSArray class]]) {
+                NSMutableArray *result = [NSMutableArray array];
+                for (id ident in (NSArray *)ids) {
+                    if ([ident isKindOfClass:[NSString class]] &&
+                        ![ident isEqualToString:@"com.apple.springboard"]) {
+                        [result addObject:ident];
+                    }
+                }
+                if ([result count] > 0) return result;
+            }
         }
     }
-    return result;
+
+    // 2. 兜底：SBApplicationController 里挑运行中的应用
+    //    （顺序不保证最近使用，但保证有卡片可显示）
+    Class ctlCls = objc_getClass("SBApplicationController");
+    if (ctlCls && [(id)ctlCls respondsToSelector:shared]) {
+        id ctl = ((id (*)(id, SEL))objc_msgSend)((id)ctlCls, shared);
+        SEL allSel = sel_registerName("applications");
+        if (ctl && [ctl respondsToSelector:allSel]) {
+            NSArray *apps = ((id (*)(id, SEL))objc_msgSend)(ctl, allSel);
+            if ([apps isKindOfClass:[NSArray class]]) {
+                NSMutableArray *result = [NSMutableArray array];
+                SEL runSel = sel_registerName("isRunning");
+                SEL pidSel = sel_registerName("pid");
+                SEL disp   = sel_registerName("displayIdentifier");
+                for (id app in apps) {
+                    BOOL running = NO;
+                    if ([app respondsToSelector:runSel]) {
+                        running = ((BOOL (*)(id, SEL))objc_msgSend)(app, runSel);
+                    } else if ([app respondsToSelector:pidSel]) {
+                        running = (((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel) > 0);
+                    }
+                    if (!running) continue;
+                    id ident = [app respondsToSelector:disp]
+                                   ? ((id (*)(id, SEL))objc_msgSend)(app, disp)
+                                   : nil;
+                    if ([ident isKindOfClass:[NSString class]] &&
+                        ![ident isEqualToString:@"com.apple.springboard"]) {
+                        [result addObject:ident];
+                    }
+                }
+                return result;
+            }
+        }
+    }
+    return nil;
 }
 
 #pragma mark - 应用信息（图标 / 名称 / 截图）与关闭应用
@@ -376,16 +413,58 @@ static id FSApplicationObjectForIdentifier(NSString *ident) {
     return ((id (*)(id, SEL, id))objc_msgSend)(ctl, sel, ident);
 }
 
-static UIImage *FSAppIconForIdentifier(NSString *ident) {
-    id app = FSApplicationObjectForIdentifier(ident);
-    if (!app) return nil;
+/// 从 iOS 4-6 标准图标缓存目录读图标（最可靠的兜底）
+static UIImage *FSAppIconFromIconCache(NSString *ident) {
+    NSString *dir = @"/var/mobile/Library/Caches/com.apple.IconsCache";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *suffixes = [NSArray arrayWithObjects:@"-icon@2x.png", @"-icon.png", @"", nil];
+    for (NSString *suf in suffixes) {
+        NSString *p = [dir stringByAppendingPathComponent:[ident stringByAppendingString:suf]];
+        if (![fm fileExistsAtPath:p]) continue;
+        UIImage *raw = [UIImage imageWithContentsOfFile:p];
+        if (raw == nil || [raw size].width < 10.0f) continue;
+        // @2x 文件手动指定 scale，避免在 retina 上被当 1x 放大显示
+        CGFloat scale = [suf isEqualToString:@"-icon@2x.png"] ? 2.0f : 1.0f;
+        return [UIImage imageWithCGImage:[raw CGImage]
+                                   scale:scale
+                             orientation:UIImageOrientationUp];
+    }
+    return nil;
+}
 
-    SEL icon = sel_registerName("icon");
-    if ([app respondsToSelector:icon]) {
-        id img = ((id (*)(id, SEL))objc_msgSend)(app, icon);
+/// SBIconModel 备选（部分固件 SBApplication -icon 拿不到图）
+static UIImage *FSAppIconFromIconModel(NSString *ident) {
+    Class cls = objc_getClass("SBIconModel");
+    SEL shared = sel_registerName("sharedInstance");
+    if (!cls || ![(id)cls respondsToSelector:shared]) return nil;
+    id model = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+    SEL sel = sel_registerName("iconForDisplayIdentifier:");
+    if (!model || ![model respondsToSelector:sel]) return nil;
+    id icon = ((id (*)(id, SEL, id))objc_msgSend)(model, sel, ident);
+    if (!icon) return nil;
+    SEL iconSel = sel_registerName("icon");
+    if ([icon respondsToSelector:iconSel]) {
+        id img = ((id (*)(id, SEL))objc_msgSend)(icon, iconSel);
         if ([img isKindOfClass:[UIImage class]]) return img;
     }
     return nil;
+}
+
+static UIImage *FSAppIconForIdentifier(NSString *ident) {
+    // 1. SBApplication -icon（部分固件返回 UIImage）
+    id app = FSApplicationObjectForIdentifier(ident);
+    if (app) {
+        SEL icon = sel_registerName("icon");
+        if ([app respondsToSelector:icon]) {
+            id img = ((id (*)(id, SEL))objc_msgSend)(app, icon);
+            if ([img isKindOfClass:[UIImage class]]) return img;
+        }
+    }
+    // 2. 图标缓存文件（iOS 6 上最稳）
+    UIImage *cached = FSAppIconFromIconCache(ident);
+    if (cached) return cached;
+    // 3. SBIconModel
+    return FSAppIconFromIconModel(ident);
 }
 
 static NSString *FSAppNameForIdentifier(NSString *ident) {
@@ -421,32 +500,51 @@ static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
                      @"/var/mobile/Library/Caches/Snapshots",
                      nil];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *bestPath = nil;
-    NSDate *bestDate = nil;
+    NSMutableArray *candidates = [NSMutableArray array];   // (path, mtime)
 
     for (NSString *dir in dirs) {
         NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
         if (![files isKindOfClass:[NSArray class]]) continue;
 
-        for (NSString *f in files) {
-            if (![f hasPrefix:ident]) continue;
-            NSString *full = [dir stringByAppendingPathComponent:f];
+        // 文件名不匹配时把目录里前几个文件名打进日志，便于排查真实命名格式
+        if ([files count] > 0) {
+            BOOL anyMatch = NO;
+            NSMutableArray *samples = [NSMutableArray array];
+            for (NSString *f in files) {
+                if ([f rangeOfString:ident].location != NSNotFound) { anyMatch = YES; break; }
+                if ([samples count] < 3) [samples addObject:f];
+            }
+            if (!anyMatch && [samples count] > 0) {
+                FSLog(@"snapshot dir %@ has %u files, samples: %@", dir, (unsigned)[files count], samples);
+            }
+        }
 
-            // 文件可能无扩展名（iOS 6 SplashBoard），用 UIImage 直接试读
+        for (NSString *f in files) {
+            // containsString: 是 iOS 8+ API，这里用 rangeOfString
+            if ([f rangeOfString:ident].location == NSNotFound) continue;
+            NSString *full = [dir stringByAppendingPathComponent:f];
             NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
             NSDate *mtime = [attrs objectForKey:NSFileModificationDate];
             if (mtime == nil) continue;
-            if (bestDate != nil && [mtime compare:bestDate] != NSOrderedDescending) continue;
-
-            UIImage *img = [UIImage imageWithContentsOfFile:full];
-            if (img && [img size].width > 50.0f && [img size].height > 50.0f) {
-                bestPath = full;
-                bestDate = mtime;
-            }
+            [candidates addObject:[NSArray arrayWithObjects:full, mtime, nil]];
         }
     }
-    if (bestPath == nil) return nil;
-    return [UIImage imageWithContentsOfFile:bestPath];
+    if ([candidates count] == 0) return nil;
+
+    // 按修改时间新->旧排序，最多解码尝试 5 个（避免全目录解码拖慢呼出）
+    [candidates sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+        return [(NSDate *)[a objectAtIndex:1] compare:(NSDate *)[b objectAtIndex:1]];
+    }];
+    // 降序：sortUsingComparator 是升序，从尾部取最新
+    NSUInteger tried = 0;
+    for (NSInteger i = (NSInteger)[candidates count] - 1; i >= 0 && tried < 5; i--, tried++) {
+        NSString *full = [(NSArray *)[candidates objectAtIndex:i] objectAtIndex:0];
+        UIImage *img = [UIImage imageWithContentsOfFile:full];
+        if (img && [img size].width > 50.0f && [img size].height > 50.0f) {
+            return img;
+        }
+    }
+    return nil;
 }
 
 /// 关闭（杀掉）应用：优先用进程 PID kill，其次 BackBoardServices 终止接口
@@ -587,10 +685,13 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
     if (_loadedShot) return;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         UIImage *img = FSAppSnapshotForIdentifier(_identifier);
-        if (!img) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (_loadedShot || img == nil) return;
+            if (_loadedShot || img == nil) {
+                FSLog(@"no snapshot for %@", _identifier);
+                return;
+            }
             _loadedShot = YES;
+            FSLog(@"snapshot loaded for %@", _identifier);
             [UIView transitionWithView:_shotView
                                duration:0.25
                                 options:UIViewAnimationOptionTransitionCrossDissolve
@@ -808,6 +909,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
     [self fs_applyLayoutMetricsWithWindowSize:window.bounds.size];
     [self fs_fetchCards];
+    FSLog(@"switcher show: %u cards: %@", (unsigned)[_identifiers count], _identifiers);
 
     // 默认停在当前前台应用那张卡
     NSString *top = FSTopAppIdentifier();
@@ -954,6 +1056,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     NSUInteger idx = [_cards indexOfObject:card];
     if (idx == NSNotFound) return;
     NSString *ident = [_identifiers objectAtIndex:idx];
+    FSLog(@"card tapped -> %@", ident);
 
     _visible = NO;
     CGFloat targetScale = (_screenW / _cardW) * 1.05f;
@@ -1144,8 +1247,8 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
         return;
     }
 
-    // 点击：点卡片切换应用，点背景退出
-    if (!_didMove && elapsed < 0.35) {
+    // 点击：点卡片切换应用，点背景退出（不限按压时长，只要没移动就算点击）
+    if (!_didMove) {
         FSCardView *card = [self fs_cardAtPoint:p];
         if (card != nil) {
             [self fs_activateCard:card];
