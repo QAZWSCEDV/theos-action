@@ -26,6 +26,13 @@ typedef struct {
     CGFloat switchDistance;            // 底部横向滑动切换应用的距离（pt），默认 55
 } FSPrefs;
 
+// Tweak.xm 会被 clang 当作 Objective-C++ 编译，而 FSGesture.m 是纯 C：
+// 这里的 C 符号声明必须用 extern "C" 包住，否则 Tweak.xm 引用它们时
+// 会按 C++ 规则把名字修饰成 _Z... 形式，链接阶段报 undefined symbol。
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern FSPrefs gFSPrefs;
 
 /// 重新读取偏好设置文件
@@ -40,6 +47,10 @@ void FSPrefsChangedCallback(CFNotificationCenterRef center,
 
 /// 当前界面方向（SpringBoard 私有 API，失败时退回 UIApplication.statusBarOrientation）
 UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 /// 全局控制器：负责悬浮窗、指示条以及三个手势动作
 @interface FSGestureController : NSObject {
