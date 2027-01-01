@@ -1,0 +1,15 @@
+{
+    Enabled = true;
+    ShowIndicator = true;
+    VibrateOnSwitcher = true;
+    ShowScreenshots = true;
+    ActivationHeight = 20;
+    KeyboardActivationHeight = 10;
+    HomeDistance = 24;
+    HoldDelay = 0.25;
+    HoldMinProgress = 6;
+    HoldTolerance = 6;
+    SwitchDistance = 32;
+    FlickTime = 0.22;
+    FlickDistance = 14;
+}

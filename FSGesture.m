@@ -7,10 +7,12 @@
 //    2. FSWindow 重写 -hitTest:withEvent:，只有落在“物理 Home 键那一侧”的窄条内的触摸
 //       才交给 FSOverlayView，其余触摸返回 nil，原样透传给 App / 系统。
 //    3. FSOverlayView 用 touchesBegan/Moved/Ended 做手势状态机：
-//         快速上滑 >= HomeDistance           -> 回主屏（GSEvent 模拟 Home 键）
-//         上滑后停住 >= HoldDelay             -> 多任务栏（SBUIController 私有方法）
-//         贴着底边横向滑 >= SwitchDistance    -> 上一个 / 下一个应用
-//    4. 所有私有 API 都用 objc_getClass / dlsym 动态拿，拿不到就安全降级，不会一加载就崩。
+//         快速上滑 / 上甩 >= 阈值              -> 回主屏（GSEvent 模拟 Home 键）
+//         上滑后停住 >= HoldDelay              -> 卡片式多任务后台（自带 UI，带动画）
+//         贴着底边横向滑 / 快甩 >= 阈值        -> 上一个 / 下一个应用
+//    4. FSCardSwitcherView：iOS 7 风格卡片式后台——截图卡片横向翻页、
+//         点卡片切应用、卡片上滑关闭应用、拖下/点背景退出，全程带动画。
+//    5. 所有私有 API 都用 objc_getClass / dlsym 动态拿，拿不到就安全降级，不会一加载就崩。
 //
 
 #import "FSGesture.h"
@@ -21,6 +23,9 @@
 #import <mach/mach_time.h>
 #import <string.h>
 #import <stddef.h>
+#import <math.h>
+#import <signal.h>
+#import <sys/types.h>
 
 #import <QuartzCore/QuartzCore.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -55,25 +60,32 @@ void FSReloadPrefs(void) {
     p.enabled                  = FSPrefBool(dict, @"Enabled", YES);
     p.showIndicator            = FSPrefBool(dict, @"ShowIndicator", YES);
     p.vibrateOnSwitcher        = FSPrefBool(dict, @"VibrateOnSwitcher", YES);
-    p.activationHeight         = FSPrefFloat(dict, @"ActivationHeight", 16.0f);
+    p.showScreenshots          = FSPrefBool(dict, @"ShowScreenshots", YES);
+    p.activationHeight         = FSPrefFloat(dict, @"ActivationHeight", 20.0f);
     p.keyboardActivationHeight = FSPrefFloat(dict, @"KeyboardActivationHeight", 10.0f);
-    p.homeDistance             = FSPrefFloat(dict, @"HomeDistance", 40.0f);
-    p.holdDelay                = FSPrefFloat(dict, @"HoldDelay", 0.40f);
-    p.holdMinProgress          = FSPrefFloat(dict, @"HoldMinProgress", 9.0f);
-    p.holdTolerance            = FSPrefFloat(dict, @"HoldTolerance", 4.0f);
-    p.switchDistance           = FSPrefFloat(dict, @"SwitchDistance", 55.0f);
+    p.homeDistance             = FSPrefFloat(dict, @"HomeDistance", 24.0f);
+    p.holdDelay                = FSPrefFloat(dict, @"HoldDelay", 0.25f);
+    p.holdMinProgress          = FSPrefFloat(dict, @"HoldMinProgress", 6.0f);
+    p.holdTolerance            = FSPrefFloat(dict, @"HoldTolerance", 6.0f);
+    p.switchDistance           = FSPrefFloat(dict, @"SwitchDistance", 32.0f);
+    p.flickTime                = FSPrefFloat(dict, @"FlickTime", 0.22f);
+    p.flickDistance            = FSPrefFloat(dict, @"FlickDistance", 14.0f);
 
     // 防御：手滑写错的配置不能把屏幕底部整条变成死区
     if (p.activationHeight < 6.0f)   p.activationHeight = 6.0f;
     if (p.activationHeight > 80.0f)  p.activationHeight = 80.0f;
     if (p.keyboardActivationHeight < 4.0f) p.keyboardActivationHeight = 4.0f;
     if (p.keyboardActivationHeight > p.activationHeight) p.keyboardActivationHeight = p.activationHeight;
-    if (p.homeDistance < 18.0f)     p.homeDistance = 18.0f;
-    if (p.holdDelay < 0.15f)        p.holdDelay = 0.15f;
+    if (p.homeDistance < 14.0f)     p.homeDistance = 14.0f;
+    if (p.holdDelay < 0.12f)        p.holdDelay = 0.12f;
     if (p.holdDelay > 2.0f)         p.holdDelay = 2.0f;
     if (p.holdMinProgress < 1.0f)   p.holdMinProgress = 1.0f;
     if (p.holdTolerance < 1.0f)     p.holdTolerance = 1.0f;
-    if (p.switchDistance < 25.0f)   p.switchDistance = 25.0f;
+    if (p.switchDistance < 18.0f)   p.switchDistance = 18.0f;
+    if (p.flickTime < 0.08f)        p.flickTime = 0.08f;
+    if (p.flickTime > 0.60f)        p.flickTime = 0.60f;
+    if (p.flickDistance < 6.0f)     p.flickDistance = 6.0f;
+    if (p.flickDistance > 60.0f)    p.flickDistance = 60.0f;
 
     gFSPrefs = p;
 }
@@ -128,15 +140,6 @@ static BOOL FSKeyboardIsOnScreen(void) {
     SEL sel = sel_registerName("isOnScreen");
     if (cls && [(id)cls respondsToSelector:sel]) {
         return ((BOOL (*)(id, SEL))objc_msgSend)((id)cls, sel);
-    }
-    return NO;
-}
-
-static BOOL FSIsSwitcherShowing(void) {
-    id uic = [objc_getClass("SBUIController") sharedInstance];
-    SEL sel = sel_registerName("isSwitcherShowing");
-    if (uic && [uic respondsToSelector:sel]) {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(uic, sel);
     }
     return NO;
 }
@@ -290,29 +293,6 @@ static void FSSimulateHomeButton(void) {
     }
 }
 
-/// 返回 YES 表示已经用私有方法打开了多任务栏；返回 NO 时调用方走双击 Home 兜底
-static BOOL FSOpenAppSwitcherDirectly(void) {
-    FSLoadGraphicsServicesIfNeeded();
-
-    id uic = [objc_getClass("SBUIController") sharedInstance];
-    if (!uic) return NO;
-    if (FSIsSwitcherShowing()) return YES;
-
-    SEL selDuration = sel_registerName("_activateSwitcher:");
-    if ([uic respondsToSelector:selDuration]) {
-        ((void (*)(id, SEL, double))objc_msgSend)(uic, selDuration, 0.35);
-        return YES;
-    }
-
-    SEL selWithDuration = sel_registerName("_activateSwitcherWithDuration:");
-    if ([uic respondsToSelector:selWithDuration]) {
-        ((void (*)(id, SEL, double))objc_msgSend)(uic, selWithDuration, 0.35);
-        return YES;
-    }
-
-    return NO;
-}
-
 #pragma mark - 应用切换（SpringBoardServices）
 
 typedef int (*FSSBSLaunchApplicationWithIdentifierFn)(CFStringRef displayIdentifier, Boolean suspended);
@@ -378,16 +358,828 @@ static NSArray *FSRecentAppIdentifiers(void) {
     return result;
 }
 
+#pragma mark - 应用信息（图标 / 名称 / 截图）与关闭应用
+
+static id FSApplicationObjectForIdentifier(NSString *ident) {
+    Class cls = objc_getClass("SBApplicationController");
+    SEL shared = sel_registerName("sharedInstance");
+    if (!cls || ![(id)cls respondsToSelector:shared]) return nil;
+
+    id ctl = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+    if (!ctl) return nil;
+
+    SEL sel = sel_registerName("applicationWithDisplayIdentifier:");
+    if (![ctl respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL, id))objc_msgSend)(ctl, sel, ident);
+}
+
+static UIImage *FSAppIconForIdentifier(NSString *ident) {
+    id app = FSApplicationObjectForIdentifier(ident);
+    if (!app) return nil;
+
+    SEL icon = sel_registerName("icon");
+    if ([app respondsToSelector:icon]) {
+        id img = ((id (*)(id, SEL))objc_msgSend)(app, icon);
+        if ([img isKindOfClass:[UIImage class]]) return img;
+    }
+    return nil;
+}
+
+static NSString *FSAppNameForIdentifier(NSString *ident) {
+    id app = FSApplicationObjectForIdentifier(ident);
+    if (app) {
+        SEL disp = sel_registerName("displayName");
+        if ([app respondsToSelector:disp]) {
+            id name = ((id (*)(id, SEL))objc_msgSend)(app, disp);
+            if ([name isKindOfClass:[NSString class]] && [name length] > 0) return name;
+        }
+        SEL nameSel = sel_registerName("name");
+        if ([app respondsToSelector:nameSel]) {
+            id name = ((id (*)(id, SEL))objc_msgSend)(app, nameSel);
+            if ([name isKindOfClass:[NSString class]] && [name length] > 0) return name;
+        }
+    }
+    // 兜底：取 bundle id 最后一段（按最后一个 '.' 分割）
+    NSRange lastDot = [ident rangeOfString:@"." options:NSBackwardsSearch];
+    if (lastDot.location != NSNotFound && lastDot.location + 1 < [ident length]) {
+        NSString *last = [ident substringFromIndex:lastDot.location + 1];
+        if ([last length] > 0) return last;
+    }
+    return ident;
+}
+
+/// 从 SplashBoard 快照目录里找该应用最近的一次截图（iOS 6 有效，拿不到返回 nil）
+static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
+    if (!gFSPrefs.showScreenshots) return nil;
+    if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return nil;
+
+    NSArray *dirs = [NSArray arrayWithObjects:
+                     @"/var/mobile/Library/SplashBoard/Snapshots",
+                     @"/var/mobile/Library/Caches/Snapshots",
+                     nil];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *bestPath = nil;
+    NSDate *bestDate = nil;
+
+    for (NSString *dir in dirs) {
+        NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
+        if (![files isKindOfClass:[NSArray class]]) continue;
+
+        for (NSString *f in files) {
+            if (![f hasPrefix:ident]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:f];
+
+            // 文件可能无扩展名（iOS 6 SplashBoard），用 UIImage 直接试读
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
+            NSDate *mtime = [attrs objectForKey:NSFileModificationDate];
+            if (mtime == nil) continue;
+            if (bestDate != nil && [mtime compare:bestDate] != NSOrderedDescending) continue;
+
+            UIImage *img = [UIImage imageWithContentsOfFile:full];
+            if (img && [img size].width > 50.0f && [img size].height > 50.0f) {
+                bestPath = full;
+                bestDate = mtime;
+            }
+        }
+    }
+    if (bestPath == nil) return nil;
+    return [UIImage imageWithContentsOfFile:bestPath];
+}
+
+/// 关闭（杀掉）应用：优先用进程 PID kill，其次 BackBoardServices 终止接口
+static void FSTerminateAppWithIdentifier(NSString *ident) {
+    if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return;
+
+    // 1. SBApplication -pid -> kill(pid, SIGKILL)，签名 100% 可靠
+    id app = FSApplicationObjectForIdentifier(ident);
+    if (app) {
+        SEL pidSel = sel_registerName("pid");
+        if ([app respondsToSelector:pidSel]) {
+            pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel);
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                FSLog(@"killed %@ (pid %d)", ident, pid);
+                return;
+            }
+        }
+    }
+
+    // 2. BKSTerminateApplicationForIdentifier（iOS 6 BackBoardServices 有导出）
+    typedef int (*FSTerminateFn)(CFStringRef);
+    void *handle = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+    if (handle) {
+        FSTerminateFn fn = (FSTerminateFn)dlsym(handle, "BKSTerminateApplicationForIdentifier");
+        if (fn) {
+            fn((CFStringRef)ident);
+            FSLog(@"terminated %@ via BKS", ident);
+            return;
+        }
+    }
+    FSLog(@"cannot terminate %@ (no method available)", ident);
+}
+
+#pragma mark - 卡片式多任务后台
+
+@interface FSCardView : UIView {
+    NSString     *_identifier;
+    UIImageView  *_shotView;      // 截图区（无截图时放占位大图标）
+    UIImageView  *_iconView;      // 占位大图标
+    UIImageView  *_rowIconView;   // 底部一行的小图标
+    UILabel      *_nameLabel;
+    BOOL         _loadedShot;
+}
+- (id)initWithIdentifier:(NSString *)identifier cardSize:(CGSize)cardSize;
+- (NSString *)identifier;
+- (void)fs_loadImageAsync;
+@end
+
+@implementation FSCardView
+
+- (id)initWithIdentifier:(NSString *)identifier cardSize:(CGSize)cardSize {
+    CGFloat rowHeight = 46.0f;
+    if ((self = [super initWithFrame:CGRectMake(0.0f, 0.0f, cardSize.width, cardSize.height + rowHeight)])) {
+        _identifier = [identifier copy];
+
+        CGFloat cardW = cardSize.width;
+        CGFloat cardH = cardSize.height;
+        UIImage *icon = FSAppIconForIdentifier(identifier);
+
+        // 截图区
+        _shotView = [[UIImageView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, cardW, cardH)];
+        _shotView.contentMode = UIViewContentModeScaleAspectFill;
+        _shotView.clipsToBounds = YES;
+        _shotView.backgroundColor = [UIColor colorWithWhite:0.14f alpha:1.0f];
+        _shotView.layer.cornerRadius = 6.0f;
+        _shotView.layer.borderWidth = 1.0f;
+        _shotView.layer.borderColor = [[UIColor colorWithWhite:1.0f alpha:0.55f] CGColor];
+        _shotView.userInteractionEnabled = NO;
+        [self addSubview:_shotView];
+
+        // 占位大图标（截图加载成功后隐藏）
+        if (icon) {
+            CGFloat big = 84.0f;
+            _iconView = [[UIImageView alloc] initWithImage:icon];
+            _iconView.frame = CGRectMake((cardW - big) / 2.0f, (cardH - big) / 2.0f, big, big);
+            _iconView.layer.cornerRadius = 14.0f;
+            _iconView.layer.masksToBounds = YES;
+            _iconView.layer.borderWidth = 1.0f;
+            _iconView.layer.borderColor = [[UIColor colorWithWhite:1.0f alpha:0.6f] CGColor];
+            _iconView.userInteractionEnabled = NO;
+            [_shotView addSubview:_iconView];
+        }
+
+        // 底部一行：小图标 + 应用名（整体居中）
+        NSString *name = FSAppNameForIdentifier(identifier);
+        if (!name) name = identifier;
+        UIFont *font = [UIFont boldSystemFontOfSize:12.0f];
+        CGSize textSize = [name sizeWithFont:font];
+        CGFloat iconW = icon ? 28.0f : 0.0f;
+        CGFloat gap = icon ? 6.0f : 0.0f;
+        CGFloat groupW = iconW + gap + textSize.width;
+        CGFloat rowY = cardH + 10.0f;
+
+        if (icon) {
+            _rowIconView = [[UIImageView alloc] initWithImage:icon];
+            _rowIconView.frame = CGRectMake((cardW - groupW) / 2.0f, rowY, 28.0f, 28.0f);
+            _rowIconView.layer.cornerRadius = 6.0f;
+            _rowIconView.layer.masksToBounds = YES;
+            _rowIconView.layer.borderWidth = 0.5f;
+            _rowIconView.layer.borderColor = [[UIColor colorWithWhite:1.0f alpha:0.5f] CGColor];
+            _rowIconView.userInteractionEnabled = NO;
+            [self addSubview:_rowIconView];
+        }
+
+        _nameLabel = [[UILabel alloc] initWithFrame:CGRectMake((cardW - groupW) / 2.0f + iconW + gap,
+                                                               rowY + 4.0f,
+                                                               textSize.width + 4.0f,
+                                                               20.0f)];
+        _nameLabel.backgroundColor = [UIColor clearColor];
+        _nameLabel.textColor = [UIColor whiteColor];
+        _nameLabel.font = font;
+        _nameLabel.textAlignment = NSTextAlignmentCenter;
+        _nameLabel.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.85f];
+        _nameLabel.shadowOffset = CGSizeMake(0.0f, 1.0f);
+        _nameLabel.text = name;
+        _nameLabel.userInteractionEnabled = NO;
+        [self addSubview:_nameLabel];
+    }
+    return self;
+}
+
+- (NSString *)identifier {
+    return _identifier;
+}
+
+- (void)dealloc {
+    [_identifier release];
+    [_shotView release];
+    [_iconView release];
+    [_rowIconView release];
+    [_nameLabel release];
+    [super dealloc];
+}
+
+/// 后台线程读截图，回来交叉淡入替换占位图标
+- (void)fs_loadImageAsync {
+    if (_loadedShot) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        UIImage *img = FSAppSnapshotForIdentifier(_identifier);
+        if (!img) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (_loadedShot || img == nil) return;
+            _loadedShot = YES;
+            [UIView transitionWithView:_shotView
+                               duration:0.25
+                                options:UIViewAnimationOptionTransitionCrossDissolve
+                             animations:^{
+                                 _shotView.image = img;
+                                 if (_iconView) _iconView.hidden = YES;
+                             }
+                             completion:nil];
+        });
+    });
+}
+
+@end
+
+@interface FSCardSwitcherView : UIView {
+    UIView         *_bgView;
+    UILabel        *_emptyLabel;
+    NSMutableArray *_cards;        // FSCardView*
+    NSMutableArray *_identifiers;  // NSString*
+    CGFloat         _offset;       // 当前选中卡（可带小数）
+    CGFloat         _cardW, _cardH, _step;
+    CGFloat         _screenW, _screenH;   // 界面坐标系尺寸
+    BOOL            _visible;
+    BOOL            _hiding;
+    BOOL            _tracking;
+    BOOL            _didMove;
+    CGPoint         _startPoint;
+    CGFloat         _startOffset;
+    CFAbsoluteTime  _startTime;
+    char            _axis;         // 0 / 'h' / 'v'
+    FSCardView     *_dragCard;
+    CGFloat         _dragDy;
+}
++ (FSCardSwitcherView *)sharedInstance;
+- (BOOL)isVisible;
+- (void)showAnimated:(BOOL)animated;
+- (void)hideAnimated:(BOOL)animated;
+- (void)relayoutIfVisible;
+@end
+
+// 悬浮 Window 永远竖屏，卡片层按当前界面方向整体旋转
+static CGAffineTransform FSSwitcherTransform(UIInterfaceOrientation o) {
+    switch (o) {
+        case UIInterfaceOrientationPortraitUpsideDown:
+            return CGAffineTransformMakeRotation((CGFloat)M_PI);
+        case UIInterfaceOrientationLandscapeLeft:      // Home 在物理右侧
+            return CGAffineTransformMakeRotation(-(CGFloat)M_PI_2);
+        case UIInterfaceOrientationLandscapeRight:     // Home 在物理左侧
+            return CGAffineTransformMakeRotation((CGFloat)M_PI_2);
+        default:
+            return CGAffineTransformIdentity;
+    }
+}
+
+static FSCardSwitcherView *FSCardSwitcherShared = nil;
+
+@implementation FSCardSwitcherView
+
++ (FSCardSwitcherView *)sharedInstance {
+    if (FSCardSwitcherShared == nil) {
+        FSCardSwitcherShared = [[FSCardSwitcherView alloc] initWithFrame:CGRectZero];
+        FSCardSwitcherShared.backgroundColor = [UIColor clearColor];
+        FSCardSwitcherShared.hidden = YES;
+        FSCardSwitcherShared.multipleTouchEnabled = NO;
+        FSCardSwitcherShared.userInteractionEnabled = YES;
+    }
+    return FSCardSwitcherShared;
+}
+
+- (id)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _cards       = [[NSMutableArray alloc] init];
+        _identifiers = [[NSMutableArray alloc] init];
+
+        _bgView = [[UIView alloc] initWithFrame:CGRectZero];
+        _bgView.backgroundColor = [UIColor blackColor];
+        _bgView.alpha = 0.0f;
+        _bgView.userInteractionEnabled = NO;
+        [self addSubview:_bgView];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_bgView release];
+    [_emptyLabel release];
+    [_cards release];
+    [_identifiers release];
+    [super dealloc];
+}
+
+- (BOOL)isVisible {
+    return _visible;
+}
+
+#pragma mark 布局
+
+- (void)fs_applyLayoutMetricsWithWindowSize:(CGSize)ws {
+    UIInterfaceOrientation o = FSCurrentInterfaceOrientation();
+    BOOL landscape = (o == UIInterfaceOrientationLandscapeLeft ||
+                      o == UIInterfaceOrientationLandscapeRight);
+    _screenW = landscape ? ws.height : ws.width;
+    _screenH = landscape ? ws.width : ws.height;
+
+    _cardW = _screenW * 0.58f;
+    if (_cardW > 200.0f) _cardW = 200.0f;
+    _cardH = _cardW * 1.5f;
+    CGFloat maxH = _screenH - 170.0f;
+    if (_cardH > maxH) _cardH = maxH;
+    if (_cardH < 120.0f) _cardH = 120.0f;
+    _step = _cardW + 24.0f;
+
+    self.bounds  = CGRectMake(0.0f, 0.0f, _screenW, _screenH);
+    self.center  = CGPointMake(ws.width / 2.0f, ws.height / 2.0f);
+    self.transform = FSSwitcherTransform(o);
+
+    _bgView.frame = self.bounds;
+    if (_emptyLabel) {
+        _emptyLabel.frame = CGRectMake(_screenW / 2.0f - 110.0f, _screenH / 2.0f - 40.0f, 220.0f, 80.0f);
+    }
+}
+
+- (void)fs_layoutCards {
+    CGFloat centerX = _screenW / 2.0f;
+    CGFloat centerY = _screenH / 2.0f - 12.0f;
+    CGFloat cardFullH = _cardH + 46.0f;
+
+    for (NSUInteger i = 0; i < [_cards count]; i++) {
+        FSCardView *card = [_cards objectAtIndex:i];
+        CGFloat x = centerX + ((CGFloat)i - _offset) * _step;
+        card.center = CGPointMake(x, centerY);
+
+        CGFloat dist = fabsf((CGFloat)i - _offset);
+        CGFloat k = dist < 1.0f ? dist : 1.0f;
+        CGFloat scale = 1.0f - 0.14f * k;   // iOS 7 风格：两侧卡片缩小变暗
+        CGFloat alpha = 1.0f - 0.55f * k;
+        card.transform = CGAffineTransformMakeScale(scale, scale);
+        card.alpha = alpha;
+        card.hidden = (dist > 2.5f);
+    }
+}
+
+- (void)fs_fetchCards {
+    for (FSCardView *card in _cards) {
+        [card removeFromSuperview];
+    }
+    [_cards removeAllObjects];
+    [_identifiers removeAllObjects];
+
+    NSArray *ids = FSRecentAppIdentifiers();
+    NSUInteger maxCards = 12;
+    for (NSString *ident in ids) {
+        if ([_identifiers count] >= maxCards) break;
+        [_identifiers addObject:ident];
+    }
+
+    CGSize cardSize = CGSizeMake(_cardW, _cardH);
+    for (NSString *ident in _identifiers) {
+        FSCardView *card = [[FSCardView alloc] initWithIdentifier:ident cardSize:cardSize];
+        [self addSubview:card];
+        [_cards addObject:card];
+        [card release];
+    }
+    for (FSCardView *card in _cards) {
+        [card fs_loadImageAsync];
+    }
+}
+
+- (void)fs_clearCards {
+    for (FSCardView *card in _cards) {
+        [card removeFromSuperview];
+    }
+    [_cards removeAllObjects];
+    [_identifiers removeAllObjects];
+}
+
+- (FSCardView *)fs_cardAtPoint:(CGPoint)p {
+    for (FSCardView *card in _cards) {
+        if (card.hidden) continue;
+        CGPoint local = [self convertPoint:p toView:card];
+        if ([card pointInside:local withEvent:nil]) return card;
+    }
+    return nil;
+}
+
+- (void)fs_animateToOffset:(CGFloat)target {
+    CGFloat maxOff = (CGFloat)[_cards count] - 1.0f;
+    if (target < 0.0f) target = 0.0f;
+    if (maxOff < 0.0f) maxOff = 0.0f;
+    if (target > maxOff) target = maxOff;
+    _offset = target;
+    [UIView animateWithDuration:0.26
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+                         [self fs_layoutCards];
+                     }
+                     completion:nil];
+}
+
+#pragma mark 打开 / 关闭
+
+- (void)showAnimated:(BOOL)animated {
+    if (_visible) return;
+    _visible = YES;
+    _hiding = NO;
+
+    UIWindow *window = [[FSGestureController sharedInstance] gestureWindow];
+    if (window == nil) {
+        _visible = NO;
+        return;
+    }
+    if (self.superview != window) {
+        [window addSubview:self];
+    }
+
+    [self fs_applyLayoutMetricsWithWindowSize:window.bounds.size];
+    [self fs_fetchCards];
+
+    // 默认停在当前前台应用那张卡
+    NSString *top = FSTopAppIdentifier();
+    _offset = 0.0f;
+    if (top != nil) {
+        NSUInteger idx = [_identifiers indexOfObject:top];
+        if (idx != NSNotFound) _offset = (CGFloat)idx;
+    }
+
+    if ([_cards count] == 0) {
+        // 没有运行中的应用：轻提示后自动收场（绝不模拟 Home 键）
+        if (_emptyLabel == nil) {
+            _emptyLabel = [[UILabel alloc] initWithFrame:CGRectMake(_screenW / 2.0f - 110.0f,
+                                                                    _screenH / 2.0f - 40.0f,
+                                                                    220.0f, 80.0f)];
+            _emptyLabel.backgroundColor = [UIColor clearColor];
+            _emptyLabel.textColor = [UIColor whiteColor];
+            _emptyLabel.font = [UIFont systemFontOfSize:15.0f];
+            _emptyLabel.textAlignment = NSTextAlignmentCenter;
+            _emptyLabel.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.85f];
+            _emptyLabel.shadowOffset = CGSizeMake(0.0f, 1.0f);
+            _emptyLabel.text = @"没有最近使用的应用";
+            _emptyLabel.userInteractionEnabled = NO;
+            _emptyLabel.alpha = 0.0f;
+            [self addSubview:_emptyLabel];
+        }
+        self.hidden = NO;
+        [UIView animateWithDuration:0.18
+                             animations:^{ _bgView.alpha = 0.6f; _emptyLabel.alpha = 1.0f; }
+                             completion:^(BOOL finished) {
+                                 [UIView animateWithDuration:0.30
+                                                       delay:0.9
+                                                     options:0
+                                                  animations:^{ _bgView.alpha = 0.0f; _emptyLabel.alpha = 0.0f; }
+                                                  completion:^(BOOL fin) {
+                                                      if (!_visible) return;
+                                                      _visible = NO;
+                                                      self.hidden = YES;
+                                                  }];
+                             }];
+        return;
+    }
+
+    [self fs_layoutCards];
+    self.hidden = NO;
+
+    if (!animated) {
+        _bgView.alpha = 0.6f;
+        return;
+    }
+
+    // 入场动画：背景淡入 + 卡片自下而上依次浮入 + 到位缩放
+    NSMutableArray *tCenters = [[NSMutableArray alloc] init];
+    NSMutableArray *tAlphas  = [[NSMutableArray alloc] init];
+    NSMutableArray *tScales  = [[NSMutableArray alloc] init];
+    for (FSCardView *card in _cards) {
+        [tCenters addObject:[NSValue valueWithCGPoint:card.center]];
+        [tAlphas addObject:[NSNumber numberWithFloat:card.alpha]];
+        [tScales addObject:[NSValue valueWithCGAffineTransform:card.transform]];
+    }
+
+    _bgView.alpha = 0.0f;
+    NSUInteger i = 0;
+    for (FSCardView *card in _cards) {
+        CGPoint tCenter = [[tCenters objectAtIndex:i] CGPointValue];
+        CGFloat tAlpha  = [[tAlphas objectAtIndex:i] floatValue];
+        CGAffineTransform tScale = [[tScales objectAtIndex:i] CGAffineTransformValue];
+
+        // 起点：屏幕下方 120pt、缩小、全透明
+        card.transform = CGAffineTransformMakeTranslation(0.0f, 120.0f);
+        card.transform = CGAffineTransformScale(card.transform, 0.86f, 0.86f);
+        card.center = CGPointMake(tCenter.x, tCenter.y + 120.0f);
+        card.alpha = 0.0f;
+
+        [UIView animateWithDuration:0.30
+                              delay:0.035f * (CGFloat)i
+                            options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+                             card.center = tCenter;
+                             card.alpha = tAlpha;
+                             card.transform = tScale;
+                         }
+                         completion:nil];
+        i++;
+    }
+    [tCenters release];
+    [tAlphas release];
+    [tScales release];
+
+    [UIView animateWithDuration:0.22 animations:^{ _bgView.alpha = 0.6f; }];
+}
+
+- (void)hideAnimated:(BOOL)animated {
+    if (!_visible) return;
+    _visible = NO;
+    _hiding = YES;
+
+    if (!animated) {
+        self.hidden = YES;
+        _hiding = NO;
+        [self fs_clearCards];
+        return;
+    }
+
+    [UIView animateWithDuration:0.24
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+                         _bgView.alpha = 0.0f;
+                         for (FSCardView *card in _cards) {
+                             CGPoint c = card.center;
+                             card.center = CGPointMake(c.x, c.y + 90.0f);
+                             card.alpha = 0.0f;
+                         }
+                     }
+                     completion:^(BOOL finished) {
+                         if (_visible) return;   // 期间又被打开了
+                         _hiding = NO;
+                         self.hidden = YES;
+                         [self fs_clearCards];
+                     }];
+}
+
+- (void)relayoutIfVisible {
+    if (!_visible || [_cards count] == 0) return;
+    UIWindow *window = self.window;
+    CGSize ws = window ? window.bounds.size : CGSizeMake(320.0f, 480.0f);
+    [self fs_applyLayoutMetricsWithWindowSize:ws];
+    [self fs_fetchCards];
+
+    NSString *top = FSTopAppIdentifier();
+    _offset = 0.0f;
+    if (top != nil) {
+        NSUInteger idx = [_identifiers indexOfObject:top];
+        if (idx != NSNotFound) _offset = (CGFloat)idx;
+    }
+    [self fs_layoutCards];
+}
+
+#pragma mark 卡片动作
+
+/// 点卡片：放大到全屏淡出，再启动应用（转场动画）
+- (void)fs_activateCard:(FSCardView *)card {
+    NSUInteger idx = [_cards indexOfObject:card];
+    if (idx == NSNotFound) return;
+    NSString *ident = [_identifiers objectAtIndex:idx];
+
+    _visible = NO;
+    CGFloat targetScale = (_screenW / _cardW) * 1.05f;
+    CGPoint targetCenter = CGPointMake(_screenW / 2.0f, _screenH / 2.0f);
+
+    [UIView animateWithDuration:0.30
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+                         _bgView.alpha = 0.0f;
+                         card.center = targetCenter;
+                         card.transform = CGAffineTransformMakeScale(targetScale, targetScale);
+                         card.alpha = 0.0f;
+                         for (FSCardView *other in _cards) {
+                             if (other != card) other.alpha = 0.0f;
+                         }
+                     }
+                     completion:^(BOOL finished) {
+                         FSLaunchApp(ident);
+                         self.hidden = YES;
+                         [self fs_clearCards];
+                         _hiding = NO;
+                     }];
+}
+
+/// 卡片上滑关闭：飞出屏幕顶部 + 渐隐，其余卡片补位，同时杀掉应用
+- (void)fs_closeCard:(FSCardView *)card {
+    NSUInteger idx = [_cards indexOfObject:card];
+    if (idx == NSNotFound) return;
+    NSString *ident = [_identifiers objectAtIndex:idx];
+
+    CGPoint c = card.center;
+    [UIView animateWithDuration:0.26
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+                         card.center = CGPointMake(c.x, c.y - _cardH * 1.2f);
+                         card.alpha = 0.0f;
+                     }
+                     completion:^(BOOL finished) {
+                         [card removeFromSuperview];
+                         [_cards removeObject:card];
+                         [_identifiers removeObject:ident];
+                         CGFloat maxOff = (CGFloat)[_cards count] - 1.0f;
+                         if (_offset > maxOff) _offset = maxOff;
+                         if (_offset < 0.0f) _offset = 0.0f;
+                         [UIView animateWithDuration:0.24
+                                             animations:^{ [self fs_layoutCards]; }
+                                             completion:nil];
+                     }];
+
+    FSTerminateAppWithIdentifier(ident);
+}
+
+#pragma mark 触摸
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+
+    if (!_visible || [[event allTouches] count] > 1 || [touches count] != 1) {
+        _tracking = NO;
+        return;
+    }
+
+    UITouch *touch = [touches anyObject];
+    _tracking = YES;
+    _didMove = NO;
+    _axis = 0;
+    _dragCard = nil;
+    _dragDy = 0.0f;
+    _startPoint = [touch locationInView:self];
+    _startOffset = _offset;
+    _startTime = CFAbsoluteTimeGetCurrent();
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesMoved:touches withEvent:event];
+    if (!_tracking) return;
+
+    UITouch *touch = [touches anyObject];
+    CGPoint p = [touch locationInView:self];
+    CGFloat dx = p.x - _startPoint.x;
+    CGFloat dy = p.y - _startPoint.y;
+    if (fabsf(dx) > 4.0f || fabsf(dy) > 4.0f) _didMove = YES;
+
+    if (_axis == 0) {
+        if (fabsf(dx) > 9.0f && fabsf(dx) > fabsf(dy) * 1.15f) {
+            _axis = 'h';   // 横向翻卡
+        } else if (fabsf(dy) > 12.0f) {
+            _axis = 'v';   // 纵向：卡片上滑关闭 / 向下拖退出
+        }
+    }
+
+    if (_axis == 'h') {
+        CGFloat off = _startOffset - dx / _step;
+        CGFloat maxOff = (CGFloat)[_cards count] - 1.0f;
+        if (off < 0.0f) {
+            off *= 0.35f;                                   // 两端橡皮筋阻尼
+        } else if (off > maxOff) {
+            off = maxOff + (off - maxOff) * 0.35f;
+        }
+        _offset = off;
+        [self fs_layoutCards];
+    } else if (_axis == 'v') {
+        if (_dragCard == nil) {
+            _dragCard = [self fs_cardAtPoint:p];
+        }
+        if (_dragCard != nil) {
+            NSUInteger idx = [_cards indexOfObject:_dragCard];
+            CGFloat dist = (idx == NSNotFound) ? 0.0f : fabsf((CGFloat)idx - _offset);
+            CGFloat dk = dist < 1.0f ? dist : 1.0f;
+            CGFloat baseAlpha = 1.0f - 0.55f * dk;
+            CGFloat scale = 1.0f - 0.14f * dk;
+            CGFloat down = (dy < 0.0f) ? dy : 0.0f;   // 只有向上拖才有意义
+            _dragDy = down;
+
+            CGAffineTransform tr = CGAffineTransformMakeTranslation(0.0f, down);
+            tr = CGAffineTransformConcat(tr, CGAffineTransformMakeScale(scale, scale));
+            _dragCard.transform = tr;
+
+            CGFloat k = -down / _cardH;
+            if (k > 1.0f) k = 1.0f;
+            _dragCard.alpha = baseAlpha * (1.0f - 0.85f * k);
+        }
+        // 拖背景时不动卡片，抬手时判定是否退出
+    }
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    if (!_tracking) return;
+    _tracking = NO;
+
+    UITouch *touch = [touches anyObject];
+    CGPoint p = [touch locationInView:self];
+    CGFloat dx = p.x - _startPoint.x;
+    CGFloat dy = p.y - _startPoint.y;
+    CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - _startTime;
+    char axis = _axis;
+    FSCardView *dragCard = (_dragCard != nil && [_cards indexOfObject:_dragCard] != NSNotFound)
+                               ? [_dragCard retain] : nil;
+    CGFloat dragDy = _dragDy;
+    _dragCard = nil;
+    _dragDy = 0.0f;
+    _axis = 0;
+
+    if (axis == 'h') {
+        // 翻页判定：位移超过 0.35 张卡，或速度够快的甩动
+        CGFloat dt = elapsed > 0.01f ? elapsed : 0.01f;
+        CGFloat vel = dx / dt;                       // pt/s，正 = 向右甩
+        NSInteger count = (NSInteger)[_cards count];
+        NSInteger startIdx = (NSInteger)(_startOffset + 0.5f);
+        if (startIdx > count - 1) startIdx = count - 1;
+        if (startIdx < 0) startIdx = 0;
+        CGFloat movedCards = -dx / _step;
+
+        NSInteger target = startIdx;
+        if (movedCards > 0.35f || (vel < -550.0f && movedCards > 0.06f)) {
+            target = startIdx + 1;   // 手指左移 -> 下一张
+        } else if (movedCards < -0.35f || (vel > 550.0f && movedCards < -0.06f)) {
+            target = startIdx - 1;   // 手指右移 -> 上一张
+        }
+        [dragCard release];
+        [self fs_animateToOffset:(CGFloat)target];
+        return;
+    }
+
+    if (axis == 'v' && dragCard != nil) {
+        BOOL close = (dragDy < -_cardH * 0.28f) ||
+                     (dragDy < -36.0f && elapsed < 0.30f);
+        if (close) {
+            [self fs_closeCard:dragCard];
+        } else {
+            // 没到位：弹回原位
+            [UIView animateWithDuration:0.24
+                                  delay:0.0
+                                options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{ [self fs_layoutCards]; }
+                             completion:nil];
+        }
+        [dragCard release];
+        return;
+    }
+
+    if (axis == 'v' && dragCard == nil && dy > 50.0f) {
+        [dragCard release];
+        [self hideAnimated:YES];    // 向下拖背景 -> 退出后台
+        return;
+    }
+
+    // 点击：点卡片切换应用，点背景退出
+    if (!_didMove && elapsed < 0.35) {
+        FSCardView *card = [self fs_cardAtPoint:p];
+        if (card != nil) {
+            [self fs_activateCard:card];
+            return;
+        }
+        [self hideAnimated:YES];
+        return;
+    }
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    if (_dragCard != nil) {
+        [UIView animateWithDuration:0.24
+                              animations:^{ [self fs_layoutCards]; }
+                              completion:nil];
+    }
+    _tracking = NO;
+    _dragCard = nil;
+    _dragDy = 0.0f;
+    _axis = 0;
+}
+
+@end
+
 #pragma mark - 手势视图
 
 @interface FSOverlayView : UIView {
-    BOOL      _tracking;
-    BOOL      _consumed;
-    CGPoint   _startPoint;
-    CGPoint   _holdAnchor;
-    CGFloat   _progress;    // 沿“向上”方向移动了多少 pt（离开底部边缘）
-    CGFloat   _lateral;     // 沿“向右”方向移动了多少 pt
-    NSTimer  *_holdTimer;
+    BOOL           _tracking;
+    BOOL           _consumed;
+    CGPoint        _startPoint;
+    CGPoint        _holdAnchor;
+    CGFloat        _progress;    // 沿“向上”方向移动了多少 pt（离开底部边缘）
+    CGFloat        _lateral;     // 沿“向右”方向移动了多少 pt
+    CFAbsoluteTime _startTime;   // 手势开始时间（甩动判定用）
+    NSTimer       *_holdTimer;
 }
 @end
 
@@ -444,6 +1236,7 @@ static NSArray *FSRecentAppIdentifiers(void) {
     _tracking    = YES;
     _startPoint  = [touch locationInView:nil];
     _holdAnchor  = _startPoint;
+    _startTime   = CFAbsoluteTimeGetCurrent();
     _progress    = 0.0f;
     _lateral     = 0.0f;
 }
@@ -494,22 +1287,41 @@ static NSArray *FSRecentAppIdentifiers(void) {
     [super touchesEnded:touches withEvent:event];
     if (!_tracking) return;
 
-    BOOL    wasConsumed = _consumed;
-    CGFloat progress    = _progress;
-    CGFloat lateral     = _lateral;
+    BOOL          wasConsumed = _consumed;
+    CGFloat       progress    = _progress;
+    CGFloat       lateral     = _lateral;
+    CFAbsoluteTime elapsed    = CFAbsoluteTimeGetCurrent() - _startTime;
     [self fs_reset];
 
-    // 停顿触发过多任务了，抬手不再做别的
+    // 停顿触发过卡片后台了，抬手不再做别的
     if (wasConsumed) return;
 
-    CGFloat absLateral = fabs(lateral);
+    CGFloat absLateral  = fabsf(lateral);
+    CGFloat absProgress = fabsf(progress);
+
     BOOL horizontal = (absLateral >= gFSPrefs.switchDistance) &&
-                      (absLateral >= fabs(progress) * 1.4f + 6.0f);
+                      (absLateral >= absProgress * 1.4f + 6.0f);
+    BOOL home = (progress >= gFSPrefs.homeDistance) &&
+                (absProgress > absLateral);
+
+    // 快速甩动（flick）：时间短、位移小也触发 —— 灵敏度关键
+    // （触发区内的触摸本来就到不了 App，甩动不会和 App 内滚动冲突）
+    BOOL isFlick = (elapsed <= gFSPrefs.flickTime);
+    if (!horizontal && isFlick &&
+        absLateral >= gFSPrefs.flickDistance &&
+        absLateral > absProgress + 4.0f) {
+        horizontal = YES;
+    }
+    if (!home && !horizontal && isFlick &&
+        progress >= gFSPrefs.flickDistance &&
+        absProgress > absLateral) {
+        home = YES;
+    }
 
     if (horizontal) {
         // 手指向右滑 -> 上一个应用；向左滑 -> 下一个应用
         [[FSGestureController sharedInstance] handleAppSwitchGesture:(lateral > 0.0f)];
-    } else if (progress >= gFSPrefs.homeDistance) {
+    } else if (home) {
         [[FSGestureController sharedInstance] handleHomeGesture];
     }
     // 其余情况：滑动距离不够或者又滑回去了，视为取消
@@ -530,6 +1342,10 @@ static NSArray *FSRecentAppIdentifiers(void) {
 @implementation FSWindow
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 卡片式后台打开期间：全屏接管触摸
+    if ([[FSCardSwitcherView sharedInstance] isVisible]) {
+        return [super hitTest:point withEvent:event];
+    }
     FSGestureController *controller = [FSGestureController sharedInstance];
     if (![controller shouldInterceptPoint:point inWindow:self]) {
         return nil; // 透传给下面的 SpringBoard 窗口 / App
@@ -635,6 +1451,7 @@ static NSArray *FSRecentAppIdentifiers(void) {
     }
     FSReloadPrefs();
     [self updateIndicatorForOrientation:FSCurrentInterfaceOrientation()];
+    [[FSCardSwitcherView sharedInstance] relayoutIfVisible];
 }
 
 - (void)preferencesChanged {
@@ -680,24 +1497,21 @@ static NSArray *FSRecentAppIdentifiers(void) {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     }
 
-    if (FSOpenAppSwitcherDirectly()) return;
-
-    // 兜底：模拟快速双击 Home
-    FSSimulateHomeButton();
-    if (_doubleClickTimer) {
-        [_doubleClickTimer invalidate];
-        _doubleClickTimer = nil;
-    }
-    _doubleClickTimer = [NSTimer scheduledTimerWithTimeInterval:0.12
-                                                         target:self
-                                                       selector:@selector(fs_secondHomeClick:)
-                                                       userInfo:nil
-                                                        repeats:NO];
+    // 直接呼出自定义卡片式后台（自带 UI 和动画，绝不模拟 Home 键）
+    [self toggleCardSwitcher];
 }
 
-- (void)fs_secondHomeClick:(NSTimer *)timer {
-    _doubleClickTimer = nil;
-    FSSimulateHomeButton();
+- (void)toggleCardSwitcher {
+    FSCardSwitcherView *switcher = [FSCardSwitcherView sharedInstance];
+    if ([switcher isVisible]) {
+        [switcher hideAnimated:YES];
+    } else {
+        [switcher showAnimated:YES];
+    }
+}
+
+- (UIWindow *)gestureWindow {
+    return _window;
 }
 
 - (void)handleAppSwitchGesture:(BOOL)towardsPrevious {

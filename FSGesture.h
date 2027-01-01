@@ -17,13 +17,16 @@ typedef struct {
     BOOL    enabled;                   // 总开关
     BOOL    showIndicator;             // 是否显示底部小横条
     BOOL    vibrateOnSwitcher;         // 呼出多任务时震动一下
-    CGFloat activationHeight;          // 底部触发区高度（pt），默认 16
+    BOOL    showScreenshots;           // 卡片后台是否加载应用截图，默认 YES
+    CGFloat activationHeight;          // 底部触发区高度（pt），默认 20
     CGFloat keyboardActivationHeight;  // 键盘弹出时的触发区高度（pt），默认 10
-    CGFloat homeDistance;              // 上滑触发“回主屏”的距离（pt），默认 40
-    CGFloat holdDelay;                 // 上滑后停顿多久呼出多任务（秒），默认 0.40
-    CGFloat holdMinProgress;           // 至少上滑多少 pt 才允许停顿触发多任务，默认 9
-    CGFloat holdTolerance;             // 停顿判定允许的抖动范围（pt），默认 4
-    CGFloat switchDistance;            // 底部横向滑动切换应用的距离（pt），默认 55
+    CGFloat homeDistance;              // 上滑触发“回主屏”的距离（pt），默认 24
+    CGFloat holdDelay;                 // 上滑后停顿多久呼出卡片后台（秒），默认 0.25
+    CGFloat holdMinProgress;           // 至少上滑多少 pt 才允许停顿触发多任务，默认 6
+    CGFloat holdTolerance;             // 停顿判定允许的抖动范围（pt），默认 6
+    CGFloat switchDistance;            // 底部横向滑动切换应用的距离（pt），默认 32
+    CGFloat flickTime;                 // 甩动判定：手势最长持续时长（秒），默认 0.22
+    CGFloat flickDistance;             // 甩动判定：最小位移（pt），默认 14
 } FSPrefs;
 
 // Tweak.xm 会被 clang 当作 Objective-C++ 编译，而 FSGesture.m 是纯 C：
@@ -52,7 +55,7 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
 }
 #endif
 
-/// 全局控制器：负责悬浮窗、指示条以及三个手势动作
+/// 全局控制器：负责悬浮窗、指示条、手势动作与卡片式后台
 @interface FSGestureController : NSObject {
     UIWindow                *_window;
     UIView                  *_overlayView;
@@ -60,7 +63,6 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
     UIInterfaceOrientation   _layoutOrientation;
     BOOL                     _installed;
     NSMutableArray          *_forwardStack;   // “向右滑回去”的前进栈
-    NSTimer                 *_doubleClickTimer;
 }
 
 + (FSGestureController *)sharedInstance;
@@ -76,10 +78,14 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
 /// 悬浮 Window 的 hitTest 会调用它：判断某个点是否落在底部触发区
 - (BOOL)shouldInterceptPoint:(CGPoint)point inWindow:(UIWindow *)window;
 
+/// 手势悬浮窗（卡片后台以子视图方式挂在它上面）
+- (UIWindow *)gestureWindow;
+
 /// 手势动作
-- (void)handleHomeGesture;                    // 上滑：回主屏
-- (void)handleSwitcherGesture;                // 上滑停顿：多任务栏
-- (void)handleAppSwitchGesture:(BOOL)towardsPrevious; // 底部横滑：切到上一个应用
+- (void)handleHomeGesture;                    // 上滑 / 快速上甩：回主屏
+- (void)handleSwitcherGesture;                // 上滑停顿：呼出/收起卡片式后台（绝不模拟 Home 键）
+- (void)toggleCardSwitcher;                   // 切换卡片后台
+- (void)handleAppSwitchGesture:(BOOL)towardsPrevious; // 底部横滑 / 快甩：切到上一个应用
 
 @end
 
