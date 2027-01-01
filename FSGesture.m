@@ -442,7 +442,7 @@ static NSArray *FSRecentAppIdentifiers(void) {
     [self fs_reset];
 
     _tracking    = YES;
-   _startPoint  = [touch locationInView:nil];
+    _startPoint  = [touch locationInView:nil];
     _holdAnchor  = _startPoint;
     _progress    = 0.0f;
     _lateral     = 0.0f;
