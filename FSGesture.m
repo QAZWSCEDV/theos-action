@@ -442,7 +442,7 @@ static NSArray *FSRecentAppIdentifiers(void) {
     [self fs_reset];
 
     _tracking    = YES;
-    _startPoint  = [touch locationInWindow];
+   _startPoint  = [touch locationInView:nil];
     _holdAnchor  = _startPoint;
     _progress    = 0.0f;
     _lateral     = 0.0f;
@@ -458,7 +458,7 @@ static NSArray *FSRecentAppIdentifiers(void) {
     }
 
     UITouch *touch = [touches anyObject];
-    CGPoint p = [touch locationInWindow];
+    CGPoint p = [touch locationInView:nil];
 
     FSGeo geo = FSGeoForOrientation(FSCurrentInterfaceOrientation());
     CGFloat dx = p.x - _startPoint.x;
