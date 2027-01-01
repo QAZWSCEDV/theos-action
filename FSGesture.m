@@ -70,6 +70,7 @@ void FSReloadPrefs(void) {
     p.switchDistance           = FSPrefFloat(dict, @"SwitchDistance", 32.0f);
     p.flickTime                = FSPrefFloat(dict, @"FlickTime", 0.22f);
     p.flickDistance            = FSPrefFloat(dict, @"FlickDistance", 14.0f);
+    p.indicatorHideSeconds     = FSPrefFloat(dict, @"IndicatorHideSeconds", 5.0f);
 
     // 防御：手滑写错的配置不能把屏幕底部整条变成死区
     if (p.activationHeight < 6.0f)   p.activationHeight = 6.0f;
@@ -86,6 +87,8 @@ void FSReloadPrefs(void) {
     if (p.flickTime > 0.60f)        p.flickTime = 0.60f;
     if (p.flickDistance < 6.0f)     p.flickDistance = 6.0f;
     if (p.flickDistance > 60.0f)    p.flickDistance = 60.0f;
+    if (p.indicatorHideSeconds < 0.0f)   p.indicatorHideSeconds = 0.0f;   // 0 = 常驻
+    if (p.indicatorHideSeconds > 3600.0f) p.indicatorHideSeconds = 3600.0f;
 
     gFSPrefs = p;
 }
@@ -1317,6 +1320,14 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
         home = YES;
     }
 
+    // 锁屏状态：只放行“上滑解锁”，横滑切应用 / 卡片后台一律不触发
+    if (FSIsLocked()) {
+        if (home) {
+            [[FSGestureController sharedInstance] handleHomeGesture];
+        }
+        return;
+    }
+
     if (horizontal) {
         // 手指向右滑 -> 上一个应用；向左滑 -> 下一个应用
         [[FSGestureController sharedInstance] handleAppSwitchGesture:(lateral > 0.0f)];
@@ -1358,6 +1369,11 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
 @interface FSGestureController (Private)
 - (void)updateIndicatorForOrientation:(UIInterfaceOrientation)orientation;
+- (void)fs_showIndicatorIfNeeded;      // 按配置显示横条并重新计时自动隐藏
+- (void)fs_hideIndicatorAnimated;      // 淡出横条
+- (void)fs_scheduleIndicatorHide;      // 启动/重置自动隐藏计时
+- (void)fs_indicatorHideTimerFired:(NSTimer *)timer;
+- (void)unlockDevice;                  // 锁屏上滑：调用私有 API 解锁
 @end
 
 @implementation FSGestureController
@@ -1409,17 +1425,20 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     [_window addSubview:overlay];
     _overlayView = overlay;
 
-    // 底部小横条（仅装饰，不响应触摸）
+    // 底部小横条（仅装饰，不响应触摸；初始隐藏，稍后淡入）
     _indicatorView = [[UIView alloc] initWithFrame:CGRectZero];
     _indicatorView.userInteractionEnabled = NO;
     _indicatorView.backgroundColor = [UIColor colorWithWhite:0.42f alpha:0.72f];
     _indicatorView.layer.cornerRadius = 2.5f;
     _indicatorView.layer.borderWidth = 0.5f;
     _indicatorView.layer.borderColor = [[UIColor colorWithWhite:0.0f alpha:0.30f] CGColor];
+    _indicatorView.alpha = 0.0f;
+    _indicatorView.hidden = YES;
     [_window addSubview:_indicatorView];
 
     _layoutOrientation = (UIInterfaceOrientation)-1;
     [self updateIndicatorForOrientation:FSCurrentInterfaceOrientation()];
+    [self fs_showIndicatorIfNeeded];
 
     _window.hidden = NO;
 
@@ -1438,7 +1457,67 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
         _layoutOrientation = orientation;
         _indicatorView.frame = FSIndicatorFrame(screen, orientation);
     }
-    _indicatorView.hidden = !(gFSPrefs.enabled && gFSPrefs.showIndicator);
+    // 可见性由 fs_showIndicatorIfNeeded / fs_hideIndicatorAnimated 管理（自动隐藏），这里只管几何
+}
+
+#pragma mark 横条自动隐藏
+
+- (void)fs_showIndicatorIfNeeded {
+    if (_indicatorView == nil) return;
+
+    BOOL want = (gFSPrefs.enabled && gFSPrefs.showIndicator);
+    if (!want) {
+        [self fs_hideIndicatorAnimated];
+        return;
+    }
+
+    [self fs_scheduleIndicatorHide];
+    _indicatorShown = YES;
+    _indicatorView.hidden = NO;
+    [UIView animateWithDuration:0.25
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ _indicatorView.alpha = 1.0f; }
+                     completion:nil];
+}
+
+- (void)fs_hideIndicatorAnimated {
+    if (_indicatorView == nil || _indicatorView.hidden) return;
+    _indicatorShown = NO;
+    [UIView animateWithDuration:0.35
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ _indicatorView.alpha = 0.0f; }
+                     completion:^(BOOL finished) {
+                         if (!_indicatorShown) _indicatorView.hidden = YES;
+                     }];
+}
+
+- (void)fs_scheduleIndicatorHide {
+    if (_indicatorHideTimer != nil) {
+        [_indicatorHideTimer invalidate];
+        [_indicatorHideTimer release];
+        _indicatorHideTimer = nil;
+    }
+    // 0 或负值 = 常驻显示，不启动计时
+    if (gFSPrefs.indicatorHideSeconds <= 0.0f) return;
+
+    NSTimer *timer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:gFSPrefs.indicatorHideSeconds]
+                                               interval:0.0
+                                                 target:self
+                                               selector:@selector(fs_indicatorHideTimerFired:)
+                                               userInfo:nil
+                                                repeats:NO];
+    _indicatorHideTimer = timer;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)fs_indicatorHideTimerFired:(NSTimer *)timer {
+    if (timer != _indicatorHideTimer) return;
+    [_indicatorHideTimer release];
+    _indicatorHideTimer = nil;
+    if (!_indicatorShown) return;
+    [self fs_hideIndicatorAnimated];
 }
 
 #pragma mark 状态变化
@@ -1450,6 +1529,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     }
     FSReloadPrefs();
     [self updateIndicatorForOrientation:FSCurrentInterfaceOrientation()];
+    [self fs_showIndicatorIfNeeded];   // 旋转时短暂重现横条，闲置后再次淡出
     [[FSCardSwitcherView sharedInstance] relayoutIfVisible];
 }
 
@@ -1460,6 +1540,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     }
     FSReloadPrefs();
     [self updateIndicatorForOrientation:FSCurrentInterfaceOrientation()];
+    [self fs_showIndicatorIfNeeded];
 }
 
 #pragma mark hitTest 判定
@@ -1471,7 +1552,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     [self updateIndicatorForOrientation:orientation];
 
     if (!gFSPrefs.enabled) return NO;
-    if (FSIsLocked()) return NO;
+    // 注意：锁屏时也拦截——上滑手势在锁屏界面用于解锁（handleHomeGesture 里分流）
     if (FSAssistantVisible()) return NO;
 
     CGFloat height = FSKeyboardIsOnScreen() ? gFSPrefs.keyboardActivationHeight : gFSPrefs.activationHeight;
@@ -1483,8 +1564,62 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
 - (void)handleHomeGesture {
     if (!gFSPrefs.enabled) return;
+    if (FSIsLocked()) {
+        [self unlockDevice];
+        return;
+    }
     FSLog(@"home gesture");
     FSSimulateHomeButton();
+}
+
+/// 锁屏上滑解锁：iOS 6 走 SBAwayController，iOS 7+ 走 SBLockScreenManager。
+/// 多候选动态尝试，全部失败只记日志不崩溃。设了密码的系统会转入密码输入，无法绕过密码。
+- (void)unlockDevice {
+    FSLog(@"unlock gesture");
+
+    // 1. iOS 7+：SBLockScreenManager -unlockWithSound:
+    Class lockMgr = objc_getClass("SBLockScreenManager");
+    if (lockMgr != nil) {
+        SEL shared = sel_registerName("sharedInstance");
+        if ([(id)lockMgr respondsToSelector:shared]) {
+            id inst = ((id (*)(id, SEL))objc_msgSend)((id)lockMgr, shared);
+            SEL unlock = sel_registerName("unlockWithSound:");
+            if (inst != nil && [inst respondsToSelector:unlock]) {
+                FSLog(@"unlock via SBLockScreenManager");
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(inst, unlock, YES);
+                return;
+            }
+        }
+    }
+
+    // 2. iOS 6：SBAwayController 候选方法依次尝试
+    Class awayCls = objc_getClass("SBAwayController");
+    SEL awayShared = sel_registerName("sharedAwayController");
+    if (awayCls != nil && [(id)awayCls respondsToSelector:awayShared]) {
+        id away = ((id (*)(id, SEL))objc_msgSend)((id)awayCls, awayShared);
+        if (away != nil) {
+            SEL unlockSound = sel_registerName("unlockWithSound:");
+            if ([away respondsToSelector:unlockSound]) {
+                FSLog(@"unlock via SBAwayController unlockWithSound:");
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(away, unlockSound, YES);
+                return;
+            }
+            SEL unlockPlain = sel_registerName("unlock");
+            if ([away respondsToSelector:unlockPlain]) {
+                FSLog(@"unlock via SBAwayController unlock");
+                ((void (*)(id, SEL))objc_msgSend)(away, unlockPlain);
+                return;
+            }
+            SEL dismiss = sel_registerName("dismissAnimated:");
+            if ([away respondsToSelector:dismiss]) {
+                FSLog(@"unlock via SBAwayController dismissAnimated:");
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(away, dismiss, NO);
+                return;
+            }
+        }
+    }
+
+    FSLog(@"no unlock API available on this firmware");
 }
 
 - (void)handleSwitcherGesture {

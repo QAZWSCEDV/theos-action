@@ -12,4 +12,5 @@
     SwitchDistance = 32;
     FlickTime = 0.22;
     FlickDistance = 14;
+    IndicatorHideSeconds = 5;
 }

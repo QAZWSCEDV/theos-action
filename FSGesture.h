@@ -27,6 +27,7 @@ typedef struct {
     CGFloat switchDistance;            // 底部横向滑动切换应用的距离（pt），默认 32
     CGFloat flickTime;                 // 甩动判定：手势最长持续时长（秒），默认 0.22
     CGFloat flickDistance;             // 甩动判定：最小位移（pt），默认 14
+    CGFloat indicatorHideSeconds;      // 底部横条闲置多少秒后自动淡出；0 = 常驻显示，默认 5
 } FSPrefs;
 
 // Tweak.xm 会被 clang 当作 Objective-C++ 编译，而 FSGesture.m 是纯 C：
@@ -62,6 +63,8 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
     UIView                  *_indicatorView;
     UIInterfaceOrientation   _layoutOrientation;
     BOOL                     _installed;
+    BOOL                     _indicatorShown;   // 横条“期望可见”状态（自动隐藏动画用）
+    NSTimer                 *_indicatorHideTimer; // 横条自动隐藏计时器
     NSMutableArray          *_forwardStack;   // “向右滑回去”的前进栈
 }
 

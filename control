@@ -1,10 +1,10 @@
 Package: com.zhf.fsgesture
 Name: FSGesture
-Version: 1.1.0
+Version: 1.2.0
 Architecture: iphoneos-arm
-Description: 为 iOS 6 (iPhone 4s) 模拟 iPhone X 式全面屏手势：底部上滑/上甩回主屏、上滑停顿呼出卡片式多任务后台（带动画）、底部横滑切换应用。
+Description: 为 iOS 6 (iPhone 4s) 模拟 iPhone X 式全面屏手势：底部上滑/上甩回主屏、上滑停顿呼出卡片式多任务后台（带动画）、底部横滑切换应用、锁屏上滑解锁、横条闲置自动隐藏。
 Homepage: https://example.invalid/fsgesture
-Maintainer: zhf
-Author: zhf
+Maintainer: nkx <33550336@wfls.com>
+Author: nkx <33550336@wfls.com>
 Section: Tweaks
 Depends: mobilesubstrate, firmware (>= 6.0)
