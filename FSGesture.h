@@ -42,6 +42,10 @@ extern FSPrefs gFSPrefs;
 /// 重新读取偏好设置文件
 void FSReloadPrefs(void);
 
+/// 仅当偏好设置文件有变化（mtime 变了）时才重新读取；返回 YES 表示发生了重载。
+/// SpringBoard 端每秒轮询它，这样在"设置"里改完选项无需重启/注销即可生效。
+BOOL FSReloadPrefsIfChanged(void);
+
 /// Darwin 通知回调（com.zhf.fsgesture.prefsChanged）
 void FSPrefsChangedCallback(CFNotificationCenterRef center,
                             void *observer,

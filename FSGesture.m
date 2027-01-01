@@ -38,6 +38,14 @@ FSPrefs gFSPrefs;
 
 static NSString *const kFSPrefsPath = @"/var/mobile/Library/Preferences/com.zhf.fsgesture.plist";
 
+static CFAbsoluteTime gFSLastPrefsMTime = -1.0;
+
+static CFAbsoluteTime FSPrefsFileMTime(void) {
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:kFSPrefsPath error:NULL];
+    id d = [attrs objectForKey:NSFileModificationDate];
+    return d ? (CFAbsoluteTime)[d timeIntervalSinceReferenceDate] : 0.0;
+}
+
 static CGFloat FSPrefFloat(NSDictionary *dict, NSString *key, CGFloat def) {
     id value = [dict objectForKey:key];
     return [value isKindOfClass:[NSNumber class]] ? (CGFloat)[value doubleValue] : def;
@@ -49,6 +57,7 @@ static BOOL FSPrefBool(NSDictionary *dict, NSString *key, BOOL def) {
 }
 
 void FSReloadPrefs(void) {
+    gFSLastPrefsMTime = FSPrefsFileMTime();
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:kFSPrefsPath];
     if (![dict isKindOfClass:[NSDictionary class]]) {
         dict = nil;
@@ -91,6 +100,13 @@ void FSReloadPrefs(void) {
     if (p.indicatorHideSeconds > 3600.0f) p.indicatorHideSeconds = 3600.0f;
 
     gFSPrefs = p;
+}
+
+BOOL FSReloadPrefsIfChanged(void) {
+    CFAbsoluteTime m = FSPrefsFileMTime();
+    if (m == gFSLastPrefsMTime) return NO;
+    FSReloadPrefs();
+    return YES;
 }
 
 #pragma mark - 设备 / SpringBoard 状态查询
@@ -282,13 +298,14 @@ static void FSSendMenuButtonEvent(uint32_t type) {
 static void FSSimulateHomeButton(void) {
     FSLoadGraphicsServicesIfNeeded();
 
+    // 主路径：GSEvent 系统菜单键（SpringBoard 的事件循环处理，与前台是谁无关）
     if (FSGSSendSystemEventPtr) {
         FSSendMenuButtonEvent(kFSGSEventMenuButtonDown);
         FSSendMenuButtonEvent(kFSGSEventMenuButtonUp);
-        return;
     }
 
-    // 兜底：老办法，仅部分系统版本有效
+    // 兜底：直接触发 SBUIController 的菜单键处理 —— 两条路径都试，
+    // 重复按 Home 无害（最坏情况只是再次回到桌面/首页）。
     id uic = [objc_getClass("SBUIController") sharedInstance];
     SEL sel = sel_registerName("clickedMenuButton");
     if (uic && [uic respondsToSelector:sel]) {
@@ -1505,6 +1522,8 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 - (void)fs_hideIndicatorAnimated;      // 淡出横条
 - (void)fs_scheduleIndicatorHide;      // 启动/重置自动隐藏计时
 - (void)fs_indicatorHideTimerFired:(NSTimer *)timer;
+- (void)fs_showSwitcherAfterAppExit;   // 退桌面后弹卡片（带一次重试）
+- (void)fs_prefsWatchTimerFired:(NSTimer *)timer; // 每秒检查设置文件是否变化
 - (void)unlockDevice;                  // 锁屏上滑：调用私有 API 解锁
 @end
 
@@ -1574,7 +1593,21 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
     _window.hidden = NO;
 
+    // 每秒检查设置文件 mtime：「设置」里改完选项后无需重启/注销，自动热重载
+    [NSTimer scheduledTimerWithTimeInterval:1.0
+                                     target:self
+                                   selector:@selector(fs_prefsWatchTimerFired:)
+                                   userInfo:nil
+                                    repeats:YES];
+
     FSLog(@"installed (enabled=%d, activationHeight=%.1f)", gFSPrefs.enabled, gFSPrefs.activationHeight);
+}
+
+- (void)fs_prefsWatchTimerFired:(NSTimer *)timer {
+    if (FSReloadPrefsIfChanged()) {
+        FSLog(@"prefs file changed - hot reloading");
+        [self preferencesChanged];
+    }
 }
 
 - (void)installTimerFired:(NSTimer *)timer {
@@ -1720,12 +1753,13 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     }
     FSLog(@"home gesture");
 
-    // 有前台 App 时（这条调用多半来自 App 进程转发的远程手势）：直接退回桌面。
-    // GSSendSystemEvent 模拟 Home 只对 SpringBoard 自己的事件循环可靠，
-    // 对前台 App 不可依赖，所以 App 内统一走 SBSLaunchApplicationWithIdentifier。
+    // 有前台 App 时（这条调用多半来自 App 进程转发的远程手势）：
+    // Home 键是系统按键，始终由 SpringBoard 自己的事件循环处理 —— GSEvent 菜单键
+    // 在任何前台状态下都可靠。FSLaunchApp(springboard) 只作为补充备份。
     NSString *top = FSTopAppIdentifier();
     if (top != nil) {
-        FSLog(@"home gesture in app (%@) -> back to springboard", top);
+        FSLog(@"home gesture in app (%@) -> simulate home", top);
+        FSSimulateHomeButton();
         FSLaunchApp(@"com.apple.springboard");
         return;
     }
@@ -1799,15 +1833,30 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
     // App 在前台（本地手势触发不到这里，多半是 App 进程转发的远程动作）：
     // 卡片 UI 住在 SpringBoard 的悬浮窗里，触摸只在 SpringBoard 前台时才收得到，
-    // 所以必须先把 App 退到桌面，等退桌面动画结束再弹出卡片。
+    // 所以必须先把 App 退回桌面，确认回到桌面后再弹出卡片。
     if (FSTopAppIdentifier() != nil) {
         FSLog(@"switcher gesture in app -> back to springboard first");
+        FSSimulateHomeButton();
         FSLaunchApp(@"com.apple.springboard");
-        [self performSelector:@selector(toggleCardSwitcher) withObject:nil afterDelay:0.45f];
+        [self performSelector:@selector(fs_showSwitcherAfterAppExit) withObject:nil afterDelay:0.45f];
         return;
     }
 
     [switcher showAnimated:YES];
+}
+
+/// 退桌面动画结束后检查：还在 App 里就再补一次 Home；回到桌面了就把卡片弹出来。
+- (void)fs_showSwitcherAfterAppExit {
+    if (FSTopAppIdentifier() != nil) {
+        FSLog(@"still in app after home, pressing home again");
+        FSSimulateHomeButton();
+        [self performSelector:@selector(toggleCardSwitcher) withObject:nil afterDelay:0.40f];
+        return;
+    }
+    FSCardSwitcherView *switcher = [FSCardSwitcherView sharedInstance];
+    if (![switcher isVisible]) {
+        [switcher showAnimated:YES];
+    }
 }
 
 - (void)handleAppSwitchGestureTowardsPrevious {
@@ -2002,6 +2051,13 @@ BOOL FSAppHandleSendEvent(UIWindow *window, UIEvent *event) {
         gAppConsumed  = NO;
         gAppAborted   = NO;
         FSAppScheduleHoldTimer();
+
+        // 让 SpringBoard 把底部横条淡入请回来（横条住在 SpringBoard 的悬浮窗里，
+        // App 进程碰不到它；不通知的话在 App 里横条隐藏后就永远不再出现）。
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFSTR("com.zhf.fsgesture.act.peek"),
+                                             NULL, NULL, YES);
+
         FSLog(@"app-side tracking began");
         return YES;
     }
@@ -2081,6 +2137,8 @@ static void FSActionCallback(CFNotificationCenterRef center,
         sel = @selector(handleAppSwitchGestureTowardsPrevious);
     } else if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.next"), 0) == 0) {
         sel = @selector(handleAppSwitchGestureTowardsNext);
+    } else if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.peek"), 0) == 0) {
+        sel = @selector(peekIndicator);
     }
     if (sel == NULL) return;
     FSLog(@"remote action received");
@@ -2100,5 +2158,8 @@ void FSRegisterActionObservers(void) {
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
                                     CFSTR("com.zhf.fsgesture.act.next"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
+                                    CFSTR("com.zhf.fsgesture.act.peek"), NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
 }
