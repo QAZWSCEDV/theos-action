@@ -457,6 +457,44 @@ static id FSApplicationObjectForIdentifier(NSString *ident) {
     return ((id (*)(id, SEL, id))objc_msgSend)(ctl, sel, ident);
 }
 
+/// 从卡片激活应用。【借鉴开源 CardSwitcher】优先用 SpringBoard 自己的激活接口
+/// （iOS 6.1 头已核实存在）：
+///   - 当前在桌面（无前台 App）：SBUIController -activateApplicationAnimated:
+///   - 当前有前台 App：        SBUIController -activateApplicationFromSwitcher:
+/// 失败再退回 SBSLaunchApplicationWithIdentifier。
+static BOOL FSActivateApp(NSString *ident) {
+    if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return NO;
+
+    @try {
+        id app = FSApplicationObjectForIdentifier(ident);
+        Class uicCls = objc_getClass("SBUIController");
+        if (app != nil && uicCls) {
+            SEL shared = sel_registerName("sharedInstance");
+            if ([(id)uicCls respondsToSelector:shared]) {
+                id uic = ((id (*)(id, SEL))objc_msgSend)((id)uicCls, shared);
+                if (uic != nil) {
+                    SEL sel = NULL;
+                    if (FSTopAppIdentifier() != nil) {
+                        SEL fromSwitcher = sel_registerName("activateApplicationFromSwitcher:");
+                        if ([uic respondsToSelector:fromSwitcher]) sel = fromSwitcher;
+                    } else {
+                        SEL animated = sel_registerName("activateApplicationAnimated:");
+                        if ([uic respondsToSelector:animated]) sel = animated;
+                    }
+                    if (sel != NULL) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(uic, sel, app);
+                        FSLog(@"activate %@ via SBUIController", ident);
+                        return YES;
+                    }
+                }
+            }
+        }
+    } @catch (id exception) {
+        FSLog(@"activate exception for %@", ident);
+    }
+    return FSLaunchApp(ident);
+}
+
 /// 从 iOS 4-6 标准图标缓存目录读图标（最可靠的兜底）
 static UIImage *FSAppIconFromIconCache(NSString *ident) {
     NSString *dir = @"/var/mobile/Library/Caches/com.apple.IconsCache";
@@ -578,11 +616,58 @@ static NSString *FSAppNameForIdentifier(NSString *ident) {
     return ident;
 }
 
-/// 从 SplashBoard 快照目录里找该应用最近的一次截图（iOS 6 有效，拿不到返回 nil）
+/// 应用快照（卡片预览图）。
+/// 【借鉴开源 CardSwitcher (kylehowells/CardSwitcher_old)】iOS 上拿应用最近画面的
+/// 正道是 SBApplication 的 defaultImage 接口（SpringBoard 自己做 zoom 动画用的快照）：
+///   - iOS 4/5  : - (id)defaultImage:(char *)arg1;            直接返回 UIImage
+///   - iOS 6.1  : - (id)defaultImage:(char *)arg1 preferredScale:(float)arg2
+///                originalOrientation:(int *)arg3 currentOrientation:(int *)arg4;
+///                返回 UIImage 或 SBDefaultImageInfo（带 -image 属性）
+/// 必须在主线程调用（SpringBoard 内部对象，不做线程安全保证）。
+static UIImage *FSAppSnapshotFromDefaultImage(NSString *ident) {
+    id app = FSApplicationObjectForIdentifier(ident);
+    if (app == nil) return nil;
+
+    id result = nil;
+    SEL plain = sel_registerName("defaultImage:");
+    SEL full  = sel_registerName("defaultImage:preferredScale:originalOrientation:currentOrientation:");
+    if ([app respondsToSelector:plain]) {
+        result = ((id (*)(id, SEL, char *))objc_msgSend)(app, plain, NULL);
+    } else if ([app respondsToSelector:full]) {
+        result = ((id (*)(id, SEL, char *, float, int *, int *))objc_msgSend)(app, full, NULL, 0.0f, NULL, NULL);
+    }
+    if (result == nil) return nil;
+
+    UIImage *img = nil;
+    if ([result isKindOfClass:[UIImage class]]) {
+        img = (UIImage *)result;
+    } else {
+        // iOS 6 可能返回 SBDefaultImageInfo，-image 才是图
+        SEL imgSel = sel_registerName("image");
+        if ([result respondsToSelector:imgSel]) {
+            id value = ((id (*)(id, SEL))objc_msgSend)(result, imgSel);
+            if ([value isKindOfClass:[UIImage class]]) img = (UIImage *)value;
+        }
+    }
+    if (img != nil && [img size].width > 20.0f && [img size].height > 20.0f) {
+        return img;
+    }
+    return nil;
+}
+
 static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
     if (!gFSPrefs.showScreenshots) return nil;
     if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return nil;
 
+    // 1. SBApplication defaultImage（iOS 6 真正可用的快照来源）
+    @try {
+        UIImage *snapshot = FSAppSnapshotFromDefaultImage(ident);
+        if (snapshot != nil) return snapshot;
+    } @catch (id exception) {
+        FSLog(@"defaultImage exception for %@", ident);
+    }
+
+    // 2. 磁盘快照兜底（SplashBoard 是 iOS 7+ 的目录；保留只为兼容，iOS 6 通常不会命中）
     NSArray *dirs = [NSArray arrayWithObjects:
                      @"/var/mobile/Library/SplashBoard/Snapshots",
                      @"/var/mobile/Library/Caches/Snapshots",
@@ -593,19 +678,6 @@ static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
     for (NSString *dir in dirs) {
         NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
         if (![files isKindOfClass:[NSArray class]]) continue;
-
-        // 文件名不匹配时把目录里前几个文件名打进日志，便于排查真实命名格式
-        if ([files count] > 0) {
-            BOOL anyMatch = NO;
-            NSMutableArray *samples = [NSMutableArray array];
-            for (NSString *f in files) {
-                if ([f rangeOfString:ident].location != NSNotFound) { anyMatch = YES; break; }
-                if ([samples count] < 3) [samples addObject:f];
-            }
-            if (!anyMatch && [samples count] > 0) {
-                FSLog(@"snapshot dir %@ has %u files, samples: %@", dir, (unsigned)[files count], samples);
-            }
-        }
 
         for (NSString *f in files) {
             // containsString: 是 iOS 8+ API，这里用 rangeOfString
@@ -619,11 +691,10 @@ static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
     }
     if ([candidates count] == 0) return nil;
 
-    // 按修改时间新->旧排序，最多解码尝试 5 个（避免全目录解码拖慢呼出）
+    // 按修改时间排序，最多解码尝试 5 个（避免全目录解码拖慢呼出）
     [candidates sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
         return [(NSDate *)[a objectAtIndex:1] compare:(NSDate *)[b objectAtIndex:1]];
     }];
-    // 降序：sortUsingComparator 是升序，从尾部取最新
     NSUInteger tried = 0;
     for (NSInteger i = (NSInteger)[candidates count] - 1; i >= 0 && tried < 5; i--, tried++) {
         NSString *full = [(NSArray *)[candidates objectAtIndex:i] objectAtIndex:0];
@@ -809,29 +880,33 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
     [super dealloc];
 }
 
-/// 后台线程读截图，回来交叉淡入替换占位图标
+/// 加载应用快照并交叉淡入替换占位图标。
+/// 必须在主线程调用：SBApplication 的 defaultImage 接口操作的是 SpringBoard 内部对象，
+/// 不做跨线程保护（开源 CardSwitcher 同样只在主线程调用）。
 - (void)fs_loadImageAsync {
     if (_loadedShot) return;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        UIImage *img = FSAppSnapshotForIdentifier(_identifier);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (_loadedShot || img == nil) {
-                FSLog(@"no snapshot for %@", _identifier);
-                return;
-            }
-            _loadedShot = YES;
-            FSLog(@"snapshot loaded for %@", _identifier);
-            [UIView transitionWithView:_shotView
-                               duration:0.25
-                                options:UIViewAnimationOptionTransitionCrossDissolve
-                             animations:^{
-                                 _shotView.image = img;
-                                 if (_iconView) _iconView.hidden = YES;
-                                 if (_letterLabel) _letterLabel.hidden = YES;
-                             }
-                             completion:nil];
-        });
-    });
+
+    UIImage *img = nil;
+    @try {
+        img = FSAppSnapshotForIdentifier(_identifier);
+    } @catch (id exception) {
+        img = nil;
+    }
+    if (img == nil) {
+        FSLog(@"no snapshot for %@", _identifier);
+        return;
+    }
+    _loadedShot = YES;
+    FSLog(@"snapshot loaded for %@", _identifier);
+    [UIView transitionWithView:_shotView
+                      duration:0.25
+                       options:UIViewAnimationOptionTransitionCrossDissolve
+                    animations:^{
+                        _shotView.image = img;
+                        if (_iconView) _iconView.hidden = YES;
+                        if (_letterLabel) _letterLabel.hidden = YES;
+                    }
+                    completion:nil];
 }
 
 @end
@@ -1205,7 +1280,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
                          }
                      }
                      completion:^(BOOL finished) {
-                         FSLaunchApp(ident);
+                         FSActivateApp(ident);
                          self.hidden = YES;
                          [self fs_clearCards];
                          _hiding = NO;
@@ -2000,7 +2075,7 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 
     FSLog(@"switch app %@ -> %@", top, target);
 
-    if (!FSLaunchApp(target)) {
+    if (!FSActivateApp(target)) {
         // 目标应用启动失败（可能已卸载）：把刚压进去的记录弹掉
         if (towardsPrevious &&
             [_forwardStack count] > 0 &&
