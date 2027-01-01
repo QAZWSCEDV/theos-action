@@ -52,6 +52,16 @@ void FSPrefsChangedCallback(CFNotificationCenterRef center,
 /// 当前界面方向（SpringBoard 私有 API，失败时退回 UIApplication.statusBarOrientation）
 UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
 
+/// 是否运行在 SpringBoard 进程里（tweak 同时注入 App 进程，用这个分流）
+BOOL FSIsSpringBoardProcess(void);
+
+/// App 进程内手势识别（hook UIWindow sendEvent 调用）。
+/// 返回 YES 表示触摸落在了底部手势区、已被手势状态机接管——调用方必须吞掉这次事件（不调原实现）。
+BOOL FSAppHandleSendEvent(UIWindow *window, UIEvent *event);
+
+/// SpringBoard 端：注册“App 进程转发来的手势动作”通知（home / switcher / prev / next）
+void FSRegisterActionObservers(void);
+
 #ifdef __cplusplus
 }
 #endif
@@ -89,6 +99,8 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
 - (void)handleSwitcherGesture;                // 上滑停顿：呼出/收起卡片式后台（绝不模拟 Home 键）
 - (void)toggleCardSwitcher;                   // 切换卡片后台
 - (void)handleAppSwitchGesture:(BOOL)towardsPrevious; // 底部横滑 / 快甩：切到上一个应用
+- (void)handleAppSwitchGestureTowardsPrevious;        // 供 Darwin 通知回调使用
+- (void)handleAppSwitchGestureTowardsNext;            // 供 Darwin 通知回调使用
 
 /// 底部横条“召唤”：手指一碰手势区就把横条淡入请回来并重置自动隐藏计时。
 /// 自动隐藏只是视觉收起，手势区域永远有效；横条被用户关掉（ShowIndicator=NO）时才不召唤。

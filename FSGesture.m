@@ -339,8 +339,12 @@ static NSString *FSTopAppIdentifier(void) {
     return nil;
 }
 
+static id FSApplicationObjectForIdentifier(NSString *ident);
+
 static NSArray *FSRecentAppIdentifiers(void) {
-    // 1. SBAppSwitcherModel identifiers：最近使用顺序，最理想
+    // 1. SBAppSwitcherModel identifiers：最近使用顺序，最理想。
+    //    注意：这个模型记录“最近打开过”，被 kill 清掉的应用也可能仍残留在列表里，
+    //    必须用 SBApplication isRunning / pid 过滤，否则清掉的卡片还会复活。
     Class modelClass = objc_getClass("SBAppSwitcherModel");
     SEL shared = sel_registerName("sharedInstance");
     SEL idsSel = sel_registerName("identifiers");
@@ -351,9 +355,24 @@ static NSArray *FSRecentAppIdentifiers(void) {
             id ids = ((id (*)(id, SEL))objc_msgSend)(model, idsSel);
             if ([ids isKindOfClass:[NSArray class]]) {
                 NSMutableArray *result = [NSMutableArray array];
+                SEL runSel = sel_registerName("isRunning");
+                SEL pidSel = sel_registerName("pid");
                 for (id ident in (NSArray *)ids) {
                     if ([ident isKindOfClass:[NSString class]] &&
                         ![ident isEqualToString:@"com.apple.springboard"]) {
+                        BOOL running = YES;
+                        id app = FSApplicationObjectForIdentifier(ident);
+                        if (app != nil) {
+                            if ([app respondsToSelector:runSel]) {
+                                running = ((BOOL (*)(id, SEL))objc_msgSend)(app, runSel);
+                            } else if ([app respondsToSelector:pidSel]) {
+                                running = (((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel) > 0);
+                            }
+                        }
+                        if (!running) {
+                            FSLog(@"skip dead app in recents: %@", ident);
+                            continue;
+                        }
                         [result addObject:ident];
                     }
                 }
@@ -554,15 +573,21 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
     // 1. SBApplication -pid -> kill(pid, SIGKILL)，签名 100% 可靠
     id app = FSApplicationObjectForIdentifier(ident);
     if (app) {
-        SEL pidSel = sel_registerName("pid");
+        SEL pidSel    = sel_registerName("pid");
+        SEL pidSel2   = sel_registerName("processIdentifier");
+        pid_t pid = 0;
         if ([app respondsToSelector:pidSel]) {
-            pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel);
-            if (pid > 0) {
-                kill(pid, SIGKILL);
-                FSLog(@"killed %@ (pid %d)", ident, pid);
-                return;
-            }
+            pid = ((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel);
         }
+        if (pid <= 0 && [app respondsToSelector:pidSel2]) {
+            pid = ((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel2);
+        }
+        if (pid > 0) {
+            kill(pid, SIGKILL);
+            FSLog(@"killed %@ (pid %d)", ident, pid);
+            return;
+        }
+        FSLog(@"no live pid for %@, falling back to BKS", ident);
     }
 
     // 2. BKSTerminateApplicationForIdentifier（iOS 6 BackBoardServices 有导出）
@@ -1694,6 +1719,16 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
         return;
     }
     FSLog(@"home gesture");
+
+    // 有前台 App 时（这条调用多半来自 App 进程转发的远程手势）：直接退回桌面。
+    // GSSendSystemEvent 模拟 Home 只对 SpringBoard 自己的事件循环可靠，
+    // 对前台 App 不可依赖，所以 App 内统一走 SBSLaunchApplicationWithIdentifier。
+    NSString *top = FSTopAppIdentifier();
+    if (top != nil) {
+        FSLog(@"home gesture in app (%@) -> back to springboard", top);
+        FSLaunchApp(@"com.apple.springboard");
+        return;
+    }
     FSSimulateHomeButton();
 }
 
@@ -1756,8 +1791,31 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     }
 
-    // 直接呼出自定义卡片式后台（自带 UI 和动画，绝不模拟 Home 键）
-    [self toggleCardSwitcher];
+    FSCardSwitcherView *switcher = [FSCardSwitcherView sharedInstance];
+    if ([switcher isVisible]) {
+        [switcher hideAnimated:YES];
+        return;
+    }
+
+    // App 在前台（本地手势触发不到这里，多半是 App 进程转发的远程动作）：
+    // 卡片 UI 住在 SpringBoard 的悬浮窗里，触摸只在 SpringBoard 前台时才收得到，
+    // 所以必须先把 App 退到桌面，等退桌面动画结束再弹出卡片。
+    if (FSTopAppIdentifier() != nil) {
+        FSLog(@"switcher gesture in app -> back to springboard first");
+        FSLaunchApp(@"com.apple.springboard");
+        [self performSelector:@selector(toggleCardSwitcher) withObject:nil afterDelay:0.45f];
+        return;
+    }
+
+    [switcher showAnimated:YES];
+}
+
+- (void)handleAppSwitchGestureTowardsPrevious {
+    [self handleAppSwitchGesture:YES];
+}
+
+- (void)handleAppSwitchGestureTowardsNext {
+    [self handleAppSwitchGesture:NO];
 }
 
 - (void)toggleCardSwitcher {
@@ -1825,4 +1883,222 @@ void FSPrefsChangedCallback(CFNotificationCenterRef center,
                             const void *object,
                             CFDictionaryRef userInfo) {
     [[FSGestureController sharedInstance] preferencesChanged];
+}
+
+#pragma mark - App 进程内的手势识别（iOS 5+ 触摸直达前台 App，SpringBoard 收不到）
+
+BOOL FSIsSpringBoardProcess(void) {
+    return objc_getClass("SBApplicationController") != nil;
+}
+
+// App 端手势动作 → Darwin 通知名（SpringBoard 端 FSActionCallback 接收执行）
+typedef enum {
+    kFSActionHome = 0,
+    kFSActionSwitcher,
+    kFSActionPrev,
+    kFSActionNext,
+} FSRemoteAction;
+
+static void FSAppPostAction(FSRemoteAction action) {
+    CFStringRef name = CFSTR("com.zhf.fsgesture.act.home");
+    switch (action) {
+        case kFSActionSwitcher: name = CFSTR("com.zhf.fsgesture.act.switcher"); break;
+        case kFSActionPrev:     name = CFSTR("com.zhf.fsgesture.act.prev");     break;
+        case kFSActionNext:     name = CFSTR("com.zhf.fsgesture.act.next");     break;
+        default: break;
+    }
+    FSLog(@"app-side gesture -> %@", (id)name);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         name, NULL, NULL, YES);
+}
+
+// 追踪状态（同一时间最多一条触摸序列）
+static BOOL             gAppTracking  = NO;
+static BOOL             gAppConsumed  = NO;
+static BOOL             gAppAborted   = NO;
+static UITouch         *gAppTouch     = nil;
+static CGPoint          gAppStart;
+static CFAbsoluteTime   gAppStartT    = 0.0;
+static CGFloat          gAppProgress  = 0.0f;
+static CGFloat          gAppLateral   = 0.0f;
+static CGPoint          gAppHoldAnchor;
+static CFRunLoopTimerRef gAppHoldTimer = NULL;
+
+static void FSAppCancelHoldTimer(void) {
+    if (gAppHoldTimer != NULL) {
+        CFRunLoopTimerInvalidate(gAppHoldTimer);
+        CFRelease(gAppHoldTimer);
+        gAppHoldTimer = NULL;
+    }
+}
+
+static void FSAppResetTracking(void) {
+    FSAppCancelHoldTimer();
+    if (gAppTouch != nil) {
+        [gAppTouch release];
+        gAppTouch = nil;
+    }
+    gAppTracking = NO;
+    gAppConsumed = NO;
+    gAppAborted  = NO;
+    gAppProgress = 0.0f;
+    gAppLateral  = 0.0f;
+}
+
+static void FSAppHoldFired(CFRunLoopTimerRef timer, void *info) {
+    FSAppCancelHoldTimer();
+    if (!gAppTracking || gAppConsumed || gAppAborted) return;
+    if (gAppProgress < gFSPrefs.holdMinProgress) return;
+    // 正在横向滑（切应用）时停住，不应该误触发多任务
+    if (fabs(gAppLateral) > fabs(gAppProgress) * 1.4 + 6.0) return;
+    gAppConsumed = YES;
+    FSAppPostAction(kFSActionSwitcher);
+}
+
+static void FSAppScheduleHoldTimer(void) {
+    FSAppCancelHoldTimer();
+    if (!gAppTracking || gAppConsumed || gAppAborted) return;
+
+    CFAbsoluteTime fire = CFAbsoluteTimeGetCurrent() + gFSPrefs.holdDelay;
+    CFRunLoopTimerContext ctx = {0, NULL, NULL, NULL, NULL};
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+                                                   fire, 0.0, 0, 0,
+                                                   FSAppHoldFired, &ctx);
+    if (timer == NULL) return;
+    gAppHoldTimer = timer;
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+}
+
+BOOL FSAppHandleSendEvent(UIWindow *window, UIEvent *event) {
+    if (window == nil || event == nil) return NO;
+
+    NSSet *all = [event allTouches];
+    if ([all count] == 0) return NO;
+
+    if (!gAppTracking) {
+        // 只认“单指落在底部手势区”的 began，其余原样放行给 App
+        if ([all count] != 1) return NO;
+        UITouch *touch = [all anyObject];
+        if ([touch phase] != UITouchPhaseBegan) return NO;
+
+        FSReloadPrefs();   // 手势开始时刷新配置，App 里改完 plist 也热生效
+        if (!gFSPrefs.enabled) return NO;
+
+        CGPoint p = [touch locationInView:window];
+        CGFloat h = FSKeyboardIsOnScreen() ? gFSPrefs.keyboardActivationHeight
+                                           : gFSPrefs.activationHeight;
+        CGRect rect = FSActivationRect(window.bounds.size,
+                                       FSCurrentInterfaceOrientation(), h);
+        if (!CGRectContainsPoint(rect, p)) return NO;
+
+        // 启动追踪：吞掉这整条触摸序列（iPhone X 语义：手势区触摸优先给系统）
+        gAppTracking  = YES;
+        gAppTouch     = [touch retain];
+        gAppStart     = p;
+        gAppHoldAnchor = p;
+        gAppStartT    = CFAbsoluteTimeGetCurrent();
+        gAppProgress  = 0.0f;
+        gAppLateral   = 0.0f;
+        gAppConsumed  = NO;
+        gAppAborted   = NO;
+        FSAppScheduleHoldTimer();
+        FSLog(@"app-side tracking began");
+        return YES;
+    }
+
+    // 追踪期间：一律吞掉（含第二条手指的新事件，避免误触 App）
+    UITouch *touch = gAppTouch;
+    if (touch != nil && [all containsObject:touch]) {
+        UITouchPhase phase = [touch phase];
+        if (phase == UITouchPhaseMoved) {
+            CGPoint p = [touch locationInView:window];
+            FSGeo geo = FSGeoForOrientation(FSCurrentInterfaceOrientation());
+            CGFloat dx = p.x - gAppStart.x;
+            CGFloat dy = p.y - gAppStart.y;
+            gAppProgress = dx * geo.up.x + dy * geo.up.y;
+            gAppLateral  = dx * geo.right.x + dy * geo.right.y;
+
+            // 手指停住后计时：离开锚点超过容差就重新计时
+            if (fabs(p.x - gAppHoldAnchor.x) > gFSPrefs.holdTolerance ||
+                fabs(p.y - gAppHoldAnchor.y) > gFSPrefs.holdTolerance) {
+                gAppHoldAnchor = p;
+                FSAppScheduleHoldTimer();
+            }
+        } else if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+            BOOL wasConsumed = gAppConsumed;
+            BOOL cancelled   = (phase == UITouchPhaseCancelled);
+            CGFloat progress = gAppProgress;
+            CGFloat lateral  = gAppLateral;
+            CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - gAppStartT;
+            FSAppResetTracking();
+            if (cancelled || wasConsumed) return YES;
+
+            CGFloat absLateral  = fabsf(lateral);
+            CGFloat absProgress = fabsf(progress);
+
+            BOOL horizontal = (absLateral >= gFSPrefs.switchDistance) &&
+                              (absLateral >= absProgress * 1.4f + 6.0f);
+            BOOL home = (progress >= gFSPrefs.homeDistance) &&
+                        (absProgress > absLateral);
+
+            // 快速甩动（flick）：时间短、位移小也触发
+            BOOL isFlick = (elapsed <= gFSPrefs.flickTime);
+            if (!horizontal && isFlick &&
+                absLateral >= gFSPrefs.flickDistance &&
+                absLateral > absProgress + 4.0f) {
+                horizontal = YES;
+            }
+            if (!home && !horizontal && isFlick &&
+                progress >= gFSPrefs.flickDistance &&
+                absProgress > absLateral) {
+                home = YES;
+            }
+
+            if (home) {
+                FSAppPostAction(kFSActionHome);
+            } else if (horizontal) {
+                FSAppPostAction(lateral > 0.0f ? kFSActionPrev : kFSActionNext);
+            }
+            // 未达阈值：手势放弃（手势区内的轻点不回传给 App，避免误触底部控件）
+        }
+    }
+    return YES;
+}
+
+// SpringBoard 端：App 进程转发来的手势动作在这里落地执行
+static void FSActionCallback(CFNotificationCenterRef center,
+                             void *observer,
+                             CFStringRef name,
+                             const void *object,
+                             CFDictionaryRef userInfo) {
+    FSGestureController *controller = [FSGestureController sharedInstance];
+    SEL sel = NULL;
+    if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.home"), 0) == 0) {
+        sel = @selector(handleHomeGesture);
+    } else if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.switcher"), 0) == 0) {
+        sel = @selector(handleSwitcherGesture);
+    } else if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.prev"), 0) == 0) {
+        sel = @selector(handleAppSwitchGestureTowardsPrevious);
+    } else if (CFStringCompare(name, CFSTR("com.zhf.fsgesture.act.next"), 0) == 0) {
+        sel = @selector(handleAppSwitchGestureTowardsNext);
+    }
+    if (sel == NULL) return;
+    FSLog(@"remote action received");
+    [controller performSelectorOnMainThread:sel withObject:nil waitUntilDone:NO];
+}
+
+void FSRegisterActionObservers(void) {
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
+                                    CFSTR("com.zhf.fsgesture.act.home"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
+                                    CFSTR("com.zhf.fsgesture.act.switcher"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
+                                    CFSTR("com.zhf.fsgesture.act.prev"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(darwin, NULL, FSActionCallback,
+                                    CFSTR("com.zhf.fsgesture.act.next"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
 }
