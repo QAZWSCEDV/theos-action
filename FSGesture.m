@@ -340,12 +340,16 @@ static BOOL FSLaunchApp(NSString *identifier) {
 }
 
 static NSString *FSTopAppIdentifier(void) {
-    Class sbApp = objc_getClass("SBApp");
-    SEL sel = sel_registerName("_accessibilityFrontMostApplication");
+    // iOS 6.1 私有头（SpringBoard.h）证实：- _accessibilityFrontMostApplication
+    // 是 SpringBoard 类（UIApplication 子类）的实例方法，不是 SBApp 类方法。
+    // 之前对 SBApp 调用永远返回 nil —— 导致横滑切应用直接 return、
+    // App 内呼卡片不会先退桌面等一连串问题。
+    id sb = [UIApplication sharedApplication];
+    SEL sel  = sel_registerName("_accessibilityFrontMostApplication");
     SEL disp = sel_registerName("displayIdentifier");
 
-    if (sbApp && [(id)sbApp respondsToSelector:sel]) {
-        id app = ((id (*)(id, SEL))objc_msgSend)((id)sbApp, sel);
+    if (sb && [sb respondsToSelector:sel]) {
+        id app = ((id (*)(id, SEL))objc_msgSend)(sb, sel);
         if (app && [app respondsToSelector:disp]) {
             id ident = ((id (*)(id, SEL))objc_msgSend)(app, disp);
             if ([ident isKindOfClass:[NSString class]]) {
@@ -403,7 +407,11 @@ static NSArray *FSRecentAppIdentifiers(void) {
     Class ctlCls = objc_getClass("SBApplicationController");
     if (ctlCls && [(id)ctlCls respondsToSelector:shared]) {
         id ctl = ((id (*)(id, SEL))objc_msgSend)((id)ctlCls, shared);
-        SEL allSel = sel_registerName("applications");
+        // iOS 6.1 SBApplicationController.h：列表方法叫 allApplications（没有 applications）
+        SEL allSel = sel_registerName("allApplications");
+        if (!ctl || ![ctl respondsToSelector:allSel]) {
+            allSel = sel_registerName("applications");
+        }
         if (ctl && [ctl respondsToSelector:allSel]) {
             NSArray *apps = ((id (*)(id, SEL))objc_msgSend)(ctl, allSel);
             if ([apps isKindOfClass:[NSArray class]]) {
@@ -468,39 +476,90 @@ static UIImage *FSAppIconFromIconCache(NSString *ident) {
     return nil;
 }
 
-/// SBIconModel 备选（部分固件 SBApplication -icon 拿不到图）
+/// 直取路径：UIImage 私有类方法（开源 AppList 在 iOS 6 上用的快速接口）
+/// + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier format:(int)format scale:(CGFloat)scale;
+static UIImage *FSAppIconFromImageAPI(NSString *ident) {
+    Class uiImage = [UIImage class];
+    SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+    if (!uiImage || ![(id)uiImage respondsToSelector:sel]) return nil;
+
+    id img = ((id (*)(id, SEL, id, int, CGFloat))objc_msgSend)((id)uiImage, sel, ident, 0,
+                                                                 [[UIScreen mainScreen] scale]);
+    if ([img isKindOfClass:[UIImage class]] && [img size].width > 10.0f) return img;
+    return nil;
+}
+
+/// SBIconModel 路径（iOS 6.1 私有头 + 开源 AppList 同款）：
+///   [[SBIconController sharedInstance] model]                → SBIconModel
+///   - applicationIconForDisplayIdentifier: / leafIconForIdentifier:  → SBIcon
+///   - [icon getIconImage:2]                                   → UIImage（iOS 6 format=2）
 static UIImage *FSAppIconFromIconModel(NSString *ident) {
-    Class cls = objc_getClass("SBIconModel");
+    id model = nil;
     SEL shared = sel_registerName("sharedInstance");
-    if (!cls || ![(id)cls respondsToSelector:shared]) return nil;
-    id model = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
-    SEL sel = sel_registerName("iconForDisplayIdentifier:");
-    if (!model || ![model respondsToSelector:sel]) return nil;
-    id icon = ((id (*)(id, SEL, id))objc_msgSend)(model, sel, ident);
-    if (!icon) return nil;
-    SEL iconSel = sel_registerName("icon");
-    if ([icon respondsToSelector:iconSel]) {
-        id img = ((id (*)(id, SEL))objc_msgSend)(icon, iconSel);
-        if ([img isKindOfClass:[UIImage class]]) return img;
+
+    // 1) SBIconController → model
+    Class ctrlCls = objc_getClass("SBIconController");
+    if (ctrlCls && [(id)ctrlCls respondsToSelector:shared]) {
+        id ctrl = ((id (*)(id, SEL))objc_msgSend)((id)ctrlCls, shared);
+        SEL modelSel = sel_registerName("model");
+        if (ctrl && [ctrl respondsToSelector:modelSel]) {
+            model = ((id (*)(id, SEL))objc_msgSend)(ctrl, modelSel);
+        }
+    }
+    // 2) 兜底 SBIconModel sharedInstance（老固件存在）
+    if (model == nil) {
+        Class modelCls = objc_getClass("SBIconModel");
+        if (modelCls && [(id)modelCls respondsToSelector:shared]) {
+            model = ((id (*)(id, SEL))objc_msgSend)((id)modelCls, shared);
+        }
+    }
+    if (model == nil) return nil;
+
+    id icon = nil;
+    SEL s1 = sel_registerName("applicationIconForDisplayIdentifier:");
+    SEL s2 = sel_registerName("leafIconForIdentifier:");
+    if ([model respondsToSelector:s1]) {
+        icon = ((id (*)(id, SEL, id))objc_msgSend)(model, s1, ident);
+    }
+    if (icon == nil && [model respondsToSelector:s2]) {
+        icon = ((id (*)(id, SEL, id))objc_msgSend)(model, s2, ident);
+    }
+    if (icon == nil) return nil;
+
+    SEL imgSel = sel_registerName("getIconImage:");
+    if ([icon respondsToSelector:imgSel]) {
+        id img = ((id (*)(id, SEL, int))objc_msgSend)(icon, imgSel, 2);
+        if ([img isKindOfClass:[UIImage class]] && [img size].width > 10.0f) return img;
+        // 个别固件 format 2 拿不到，试 0
+        img = ((id (*)(id, SEL, int))objc_msgSend)(icon, imgSel, 0);
+        if ([img isKindOfClass:[UIImage class]] && [img size].width > 10.0f) return img;
     }
     return nil;
 }
 
 static UIImage *FSAppIconForIdentifier(NSString *ident) {
-    // 1. SBApplication -icon（部分固件返回 UIImage）
+    // 1. SBIconModel 取大图标（iOS 6.1 私有头已核实；AppList 对非小尺寸图标同路径）
+    UIImage *img = FSAppIconFromIconModel(ident);
+    if (img) return img;
+
+    // 2. UIImage 私有直取（AppList 小图标快速路径）
+    img = FSAppIconFromImageAPI(ident);
+    if (img) return img;
+
+    // 3. 图标缓存文件兜底
+    img = FSAppIconFromIconCache(ident);
+    if (img) return img;
+
+    // 4. 旧固件 SBApplication -icon（iOS 6 没有此方法，纯防御）
     id app = FSApplicationObjectForIdentifier(ident);
     if (app) {
         SEL icon = sel_registerName("icon");
         if ([app respondsToSelector:icon]) {
-            id img = ((id (*)(id, SEL))objc_msgSend)(app, icon);
-            if ([img isKindOfClass:[UIImage class]]) return img;
+            id value = ((id (*)(id, SEL))objc_msgSend)(app, icon);
+            if ([value isKindOfClass:[UIImage class]]) return value;
         }
     }
-    // 2. 图标缓存文件（iOS 6 上最稳）
-    UIImage *cached = FSAppIconFromIconCache(ident);
-    if (cached) return cached;
-    // 3. SBIconModel
-    return FSAppIconFromIconModel(ident);
+    return nil;
 }
 
 static NSString *FSAppNameForIdentifier(NSString *ident) {
@@ -583,9 +642,25 @@ static UIImage *FSAppSnapshotForIdentifier(NSString *ident) {
     return nil;
 }
 
+/// 从系统的"最近使用"模型里删掉该应用（iOS 6.1: SBAppSwitcherModel -remove:），
+/// 这样系统的双击 Home 卡片里它也会消失，不会"清完又复活"。
+static void FSRemoveFromSwitcherModel(NSString *ident) {
+    Class cls = objc_getClass("SBAppSwitcherModel");
+    SEL shared = sel_registerName("sharedInstance");
+    SEL rem    = sel_registerName("remove:");
+    if (!cls || ![(id)cls respondsToSelector:shared]) return;
+    id model = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+    if (model && [model respondsToSelector:rem]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(model, rem, ident);
+    }
+}
+
 /// 关闭（杀掉）应用：优先用进程 PID kill，其次 BackBoardServices 终止接口
 static void FSTerminateAppWithIdentifier(NSString *ident) {
     if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return;
+
+    // 先从系统最近使用列表里移除（无论后面杀进程走哪条路）
+    FSRemoveFromSwitcherModel(ident);
 
     // 1. SBApplication -pid -> kill(pid, SIGKILL)，签名 100% 可靠
     id app = FSApplicationObjectForIdentifier(ident);
@@ -629,6 +704,7 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
     UIImageView  *_iconView;      // 占位大图标
     UIImageView  *_rowIconView;   // 底部一行的小图标
     UILabel      *_nameLabel;
+    UILabel      *_letterLabel;   // 图标缺失时的首字母占位（保证卡片不空白）
     BOOL         _loadedShot;
 }
 - (id)initWithIdentifier:(NSString *)identifier cardSize:(CGSize)cardSize;
@@ -669,6 +745,19 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
             _iconView.layer.borderColor = [[UIColor colorWithWhite:1.0f alpha:0.6f] CGColor];
             _iconView.userInteractionEnabled = NO;
             [_shotView addSubview:_iconView];
+        } else {
+            // 图标拿不到：用应用名首字母大占位，卡片绝不空白
+            NSString *fallbackName = FSAppNameForIdentifier(identifier);
+            unichar ch = (fallbackName != nil && [fallbackName length] > 0)
+                             ? [fallbackName characterAtIndex:0] : '?';
+            _letterLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0f, (cardH - 96.0f) / 2.0f, cardW, 96.0f)];
+            _letterLabel.text = [[NSString stringWithCharacters:&ch length:1] uppercaseString];
+            _letterLabel.textAlignment = NSTextAlignmentCenter;
+            _letterLabel.font = [UIFont boldSystemFontOfSize:64.0f];
+            _letterLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.85f];
+            _letterLabel.backgroundColor = [UIColor clearColor];
+            _letterLabel.userInteractionEnabled = NO;
+            [_shotView addSubview:_letterLabel];
         }
 
         // 底部一行：小图标 + 应用名（整体居中）
@@ -719,6 +808,7 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
     [_iconView release];
     [_rowIconView release];
     [_nameLabel release];
+    [_letterLabel release];
     [super dealloc];
 }
 
@@ -740,6 +830,7 @@ static void FSTerminateAppWithIdentifier(NSString *ident) {
                              animations:^{
                                  _shotView.image = img;
                                  if (_iconView) _iconView.hidden = YES;
+                                 if (_letterLabel) _letterLabel.hidden = YES;
                              }
                              completion:nil];
         });
