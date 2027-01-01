@@ -302,10 +302,13 @@ static void FSSimulateHomeButton(void) {
     if (FSGSSendSystemEventPtr) {
         FSSendMenuButtonEvent(kFSGSEventMenuButtonDown);
         FSSendMenuButtonEvent(kFSGSEventMenuButtonUp);
+        return;
     }
 
-    // 兜底：直接触发 SBUIController 的菜单键处理 —— 两条路径都试，
-    // 重复按 Home 无害（最坏情况只是再次回到桌面/首页）。
+    // 兜底（仅当 GSEvent 不可用时）：直接触发 SBUIController 的菜单键处理。
+    // 注意：GSEvent 与 clickedMenuButton 绝不能叠加调用 —— 两次"按 Home"挨得太近
+    // 会被 SpringBoard 判定为双击 Home，弹出系统多任务栏，与我们的卡片后台叠加
+    // 导致界面状态错乱（死机）。
     id uic = [objc_getClass("SBUIController") sharedInstance];
     SEL sel = sel_registerName("clickedMenuButton");
     if (uic && [uic respondsToSelector:sel]) {
@@ -457,41 +460,12 @@ static id FSApplicationObjectForIdentifier(NSString *ident) {
     return ((id (*)(id, SEL, id))objc_msgSend)(ctl, sel, ident);
 }
 
-/// 从卡片激活应用。【借鉴开源 CardSwitcher】优先用 SpringBoard 自己的激活接口
-/// （iOS 6.1 头已核实存在）：
-///   - 当前在桌面（无前台 App）：SBUIController -activateApplicationAnimated:
-///   - 当前有前台 App：        SBUIController -activateApplicationFromSwitcher:
-/// 失败再退回 SBSLaunchApplicationWithIdentifier。
 static BOOL FSActivateApp(NSString *ident) {
-    if (![ident isKindOfClass:[NSString class]] || [ident length] == 0) return NO;
-
-    @try {
-        id app = FSApplicationObjectForIdentifier(ident);
-        Class uicCls = objc_getClass("SBUIController");
-        if (app != nil && uicCls) {
-            SEL shared = sel_registerName("sharedInstance");
-            if ([(id)uicCls respondsToSelector:shared]) {
-                id uic = ((id (*)(id, SEL))objc_msgSend)((id)uicCls, shared);
-                if (uic != nil) {
-                    SEL sel = NULL;
-                    if (FSTopAppIdentifier() != nil) {
-                        SEL fromSwitcher = sel_registerName("activateApplicationFromSwitcher:");
-                        if ([uic respondsToSelector:fromSwitcher]) sel = fromSwitcher;
-                    } else {
-                        SEL animated = sel_registerName("activateApplicationAnimated:");
-                        if ([uic respondsToSelector:animated]) sel = animated;
-                    }
-                    if (sel != NULL) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(uic, sel, app);
-                        FSLog(@"activate %@ via SBUIController", ident);
-                        return YES;
-                    }
-                }
-            }
-        }
-    } @catch (id exception) {
-        FSLog(@"activate exception for %@", ident);
-    }
+    // 只走 SBSLaunchApplicationWithIdentifier —— 无数 tweak 验证过的稳定路径。
+    // v1.6.0 曾借鉴开源 CardSwitcher 改用 SBUIController -activateApplicationAnimated:/
+    // -activateApplicationFromSwitcher:，但这两个私有方法期望在系统自己的
+    // showcase/switcher 上下文里被调用；在自定义卡片里直接调会让 SpringBoard
+    // 内部状态错乱（死机风险），故回退。
     return FSLaunchApp(ident);
 }
 
@@ -1685,7 +1659,9 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
 - (void)fs_hideIndicatorAnimated;      // 淡出横条
 - (void)fs_scheduleIndicatorHide;      // 启动/重置自动隐藏计时
 - (void)fs_indicatorHideTimerFired:(NSTimer *)timer;
-- (void)fs_showSwitcherAfterAppExit;   // 退桌面后弹卡片（带一次重试）
+- (void)fs_showSwitcherAfterAppExit;   // 退桌面后弹卡片（带一次重试 + 最终检查）
+- (void)fs_popSwitcherFinalCheck;      // 最终检查：还在 App 里就放弃弹卡片
+- (void)fs_showCardSwitcherNow;        // 桌面环境下立即弹卡片
 - (void)fs_prefsWatchTimerFired:(NSTimer *)timer; // 每秒检查设置文件是否变化
 - (void)unlockDevice;                  // 锁屏上滑：调用私有 API 解锁
 @end
@@ -1923,7 +1899,6 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     if (top != nil) {
         FSLog(@"home gesture in app (%@) -> simulate home", top);
         FSSimulateHomeButton();
-        FSLaunchApp(@"com.apple.springboard");
         return;
     }
     FSSimulateHomeButton();
@@ -2000,7 +1975,6 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     if (FSTopAppIdentifier() != nil) {
         FSLog(@"switcher gesture in app -> back to springboard first");
         FSSimulateHomeButton();
-        FSLaunchApp(@"com.apple.springboard");
         [self performSelector:@selector(fs_showSwitcherAfterAppExit) withObject:nil afterDelay:0.45f];
         return;
     }
@@ -2013,9 +1987,23 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     if (FSTopAppIdentifier() != nil) {
         FSLog(@"still in app after home, pressing home again");
         FSSimulateHomeButton();
-        [self performSelector:@selector(toggleCardSwitcher) withObject:nil afterDelay:0.40f];
+        [self performSelector:@selector(fs_popSwitcherFinalCheck) withObject:nil afterDelay:0.45f];
         return;
     }
+    [self fs_showCardSwitcherNow];
+}
+
+/// 最后一次检查：还没回桌面就放弃弹卡片（绝不把卡片弹在 App 上 —— 那样点了没反应，
+/// 看起来像死机）。
+- (void)fs_popSwitcherFinalCheck {
+    if (FSTopAppIdentifier() != nil) {
+        FSLog(@"cannot return to springboard - skip switcher popup");
+        return;
+    }
+    [self fs_showCardSwitcherNow];
+}
+
+- (void)fs_showCardSwitcherNow {
     FSCardSwitcherView *switcher = [FSCardSwitcherView sharedInstance];
     if (![switcher isVisible]) {
         [switcher showAnimated:YES];
