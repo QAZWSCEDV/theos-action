@@ -1344,6 +1344,10 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     _startTime   = CFAbsoluteTimeGetCurrent();
     _progress    = 0.0f;
     _lateral     = 0.0f;
+
+    // 手指一碰手势区就把横条“召唤”回来（点一下也会）：淡入 + 重置自动隐藏计时。
+    // 横条自动隐藏只是视觉收起，手势功能一直都在。
+    [[FSGestureController sharedInstance] peekIndicator];
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -1621,6 +1625,24 @@ static FSCardSwitcherView *FSCardSwitcherShared = nil;
     _indicatorHideTimer = nil;
     if (!_indicatorShown) return;
     [self fs_hideIndicatorAnimated];
+}
+
+// 手势区被触摸时“召唤”横条：淡入归来 + 重置自动隐藏计时。
+// 自动隐藏只收走视觉提示，手势判定和这里完全无关——触摸动作本身就是开关。
+- (void)peekIndicator {
+    if (_indicatorView == nil) return;
+    if (!gFSPrefs.enabled || !gFSPrefs.showIndicator) return;
+
+    [self fs_scheduleIndicatorHide];
+    if (_indicatorShown && !_indicatorView.hidden && _indicatorView.alpha > 0.995f) return;
+
+    _indicatorShown = YES;
+    _indicatorView.hidden = NO;
+    [UIView animateWithDuration:0.25
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ _indicatorView.alpha = 1.0f; }
+                     completion:nil];
 }
 
 #pragma mark 状态变化

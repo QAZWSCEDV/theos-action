@@ -90,6 +90,10 @@ UIInterfaceOrientation FSCurrentInterfaceOrientation(void);
 - (void)toggleCardSwitcher;                   // 切换卡片后台
 - (void)handleAppSwitchGesture:(BOOL)towardsPrevious; // 底部横滑 / 快甩：切到上一个应用
 
+/// 底部横条“召唤”：手指一碰手势区就把横条淡入请回来并重置自动隐藏计时。
+/// 自动隐藏只是视觉收起，手势区域永远有效；横条被用户关掉（ShowIndicator=NO）时才不召唤。
+- (void)peekIndicator;
+
 @end
 
 #endif /* FSGESTURE_H */
