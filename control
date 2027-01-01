@@ -1,9 +1,10 @@
-Package: com.nkx.statusbarlefttime
-Name: StatusBarLeftTime
-Version: 1.0
+Package: com.zhf.fsgesture
+Name: FSGesture
+Version: 1.0.0
 Architecture: iphoneos-arm
-Description: Move iOS 6 status bar time to the left
-Maintainer: NKX
-Author: NKX
+Description: 为 iOS 6 (iPhone 4s) 模拟 iPhone X 式全面屏手势：底部上滑回主屏、上滑停顿呼出多任务、底部横滑切换应用。
+Homepage: https://example.invalid/fsgesture
+Maintainer: zhf
+Author: zhf
 Section: Tweaks
-Depends: mobilesubstrate
+Depends: mobilesubstrate, firmware (>= 6.0)
